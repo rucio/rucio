@@ -571,7 +571,6 @@ class RseAttr:
     OIDC_BASE_PATH = RSEAttrObj(name="oidc_base_path", type_=str, doc="")
 
 
-
 # Literal types to allow overloading of functions with RSE attributes in their signature.
 # RSE attributes are encoded via the BooleanString decorator as VARCHAR in the database,
 # but they are used as either bool or string in the code.
