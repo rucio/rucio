@@ -25,6 +25,7 @@ import pytest
 from rucio.client.downloadclient import DownloadClient
 from rucio.common.checksum import md5
 from rucio.common.config import config_add_section, config_set
+from rucio.common.constants import RseAttr
 from rucio.common.exception import InputValidationError, NoFilesDownloaded, RucioException
 from rucio.common.types import FileToUploadDict, InternalScope
 from rucio.common.utils import generate_uuid
@@ -841,8 +842,8 @@ def test_download_protocol_match(rse_factory, did_factory, download_client, rse_
     rse_client.delete_protocols(rse=mock_rse, scheme="file")
 
     # Pretend we're on the same lan network
-    rse_client.add_rse_attribute(mock_rse, "site", "ROAMING")
-
+    # Mock protocol fails to recongize local RSEs unless they're roaming
+    rse_client.add_rse_attribute(mock_rse, RseAttr.SITE, "ROAMING")
     # Only protocol it can use to download
     add_protocol(
         mock_rse_id,
@@ -853,7 +854,7 @@ def test_download_protocol_match(rse_factory, did_factory, download_client, rse_
             "prefix": '/tmp/rucio_rse/test_%s/' % mock_rse_id,
             "impl": 'rucio.rse.protocols.posix.Default',
             "domains": {
-                'lan': {'read': 1, 'write': 1, 'delete': 0}
+                'lan': {'read': 1, 'write': 1, 'delete': None}
             }
         }
     )
