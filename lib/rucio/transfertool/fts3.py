@@ -20,7 +20,7 @@ import traceback
 import uuid
 from configparser import NoOptionError, NoSectionError
 from json import loads
-from typing import TYPE_CHECKING, Any, Optional, Union
+from typing import TYPE_CHECKING, Any, Optional, TypeVar, Union
 from urllib.parse import urlparse
 
 import requests
@@ -31,8 +31,9 @@ from requests.packages.urllib3 import disable_warnings  # pylint: disable=import
 from rucio.common.cache import MemcacheRegion
 from rucio.common.checksum import PREFERRED_CHECKSUM
 from rucio.common.config import config_get, config_get_bool, config_get_int, config_get_list
-from rucio.common.constants import FTS_COMPLETE_STATE, FTS_JOB_TYPE, FTS_STATE, RseAttr
+from rucio.common.constants import DEFAULT_VO, FTS_COMPLETE_STATE, FTS_JOB_TYPE, FTS_STATE, POLICY_ALGORITHM_TYPES_LITERAL, RseAttr
 from rucio.common.exception import DuplicateFileTransferSubmission, TransferToolTimeout, TransferToolWrongAnswer
+from rucio.common.plugins import PolicyPackageAlgorithms
 from rucio.common.policy import get_policy
 from rucio.common.stopwatch import Stopwatch
 from rucio.common.utils import APIEncoder, chunks, deep_merge_dict
@@ -45,7 +46,7 @@ from rucio.transfertool.fts3_plugins import FTS3TapeMetadataPlugin
 from rucio.transfertool.transfertool import TransferStatusReport, Transfertool, TransferToolBuilder
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Sequence
+    from collections.abc import Callable, Iterable, Sequence
 
     from sqlalchemy.orm import Session
 
@@ -928,50 +929,31 @@ class FTS3Transfertool(Transfertool):
         self.scitags_exp_id, self.scitags_activity_ids = _scitags_ids(logger=logger)
 
     @classmethod
-    def _pick_fts_server(cls, source_rse: "RseData", dest_rse: "RseData") -> Optional[str]:
-        """
-        Pick fts server to use for submission between the two given RSEs
-        """
-        source_server = source_rse.attributes.get(RseAttr.FTS, None)
-        dest_server = dest_rse.attributes.get(RseAttr.FTS, None)
-        if source_server is None or dest_server is None:
-            return None
-
-        server_to_use = dest_server
-        if source_rse.attributes.get(RseAttr.SIGN_URL, None) == 'gcs':
-            server_to_use = source_server
-
-        return server_to_use
-
-    @classmethod
     def can_perform_transfer(cls, source_rse: "RseData", dest_rse: "RseData") -> bool:
-        if cls._pick_fts_server(source_rse, dest_rse):
-            return True
-        return False
+        return source_rse.attributes.get(RseAttr.FTS) is not None and dest_rse.attributes.get(RseAttr.FTS) is not None
 
     @classmethod
     def submission_builder_for_path(cls, transfer_path: "list[DirectTransfer]", logger: "LoggerFunction" = logging.log):
         vo = None
-        if config_get_bool('common', 'multi_vo', False, None):
+        if config_get_bool("common", "multi_vo", False, None):
             vo = transfer_path[-1].rws.scope.vo
 
         sub_path = []
-        fts_host = None
         for hop in transfer_path:
-            host = cls._pick_fts_server(hop.src.rse, hop.dst.rse)
-            if host:
-                fts_host = host
+            if cls.can_perform_transfer(hop.src.rse, hop.dst.rse):
                 sub_path.append(hop)
             else:
                 break
 
         if len(sub_path) < len(transfer_path):
-            logger(logging.INFO, 'FTS3Transfertool can only submit {} hops from {}'.format(len(sub_path), [str(hop) for hop in transfer_path]))
+            logger(logging.INFO, "FTS3Transfertool can only submit %s hops from %s", len(sub_path), [str(hop) for hop in transfer_path])
 
         if sub_path:
+            fts_host = FTSHostSelection(vo=vo or DEFAULT_VO).select(sub_path)
+
             oidc_support = False
             if all(_use_tokens(t) for t in sub_path):
-                logger(logging.DEBUG, 'OAuth2/OIDC available for transfer {}'.format([str(hop) for hop in sub_path]))
+                logger(logging.DEBUG, 'OAuth2/OIDC available for transfer %s', [str(hop) for hop in sub_path])
                 oidc_support = True
             return sub_path, TransferToolBuilder(cls, external_host=fts_host, oidc_support=oidc_support, vo=vo)
         else:
@@ -1573,3 +1555,60 @@ class FTS3Transfertool(Transfertool):
 
         QUERY_DETAILS_COUNTER.labels(state='failure', host=self.__extract_host(self.external_host)).inc()
         return
+
+
+FTSHostSelectionT = TypeVar('FTSHostSelectionT', bound='FTSHostSelection')
+
+
+class FTSHostSelection(PolicyPackageAlgorithms):
+    """
+    Select the FTS host to which a transfer path is submitted
+    """
+
+    _algorithm_type: POLICY_ALGORITHM_TYPES_LITERAL = 'fts_host_selection'
+
+    def __init__(self, vo: str = DEFAULT_VO) -> None:
+        super().__init__()
+        self.vo = vo
+        self.register('default', self.default)
+
+    def select(self, transfer_path: "Sequence[DirectTransfer]") -> str:
+        """
+        Return the FTS host to use for the given transfer path
+        """
+        return self.get_configured_algorithm(self.vo)(transfer_path)
+
+    @classmethod
+    def get_configured_algorithm(cls: type[FTSHostSelectionT], vo: str) -> "Callable[[Sequence[DirectTransfer]], str]":
+        """
+        Get the configured FTS host selection algorithm
+        """
+        try:
+            configured_algorithm: str = str(config_get('transfers', cls._algorithm_type, default='default'))
+        except (NoOptionError, NoSectionError, RuntimeError):
+            configured_algorithm = 'default'
+
+        result = None
+        if configured_algorithm == 'default':
+            result = super()._get_default_algorithm(cls._algorithm_type, vo)
+        if result is None:
+            result = super()._get_one_algorithm(cls._algorithm_type, configured_algorithm)
+        return result
+
+    @classmethod
+    def register(cls: type[FTSHostSelectionT], name: str, fn_fts_host_selection: "Callable[[Sequence[DirectTransfer]], str]") -> None:
+        """
+        Register a new FTS host selection algorithm
+        """
+        algorithm_dict = {name: fn_fts_host_selection}
+        super()._register(cls._algorithm_type, algorithm_dict)
+
+    @staticmethod
+    def default(transfer_path: "Sequence[DirectTransfer]") -> str:
+        """
+        Default FTS host selection algorithm. Select destination's server, or the source's if the source is GCS
+        """
+        last = transfer_path[-1]
+        if last.src.rse.attributes.get(RseAttr.SIGN_URL) == 'gcs':
+            return last.src.rse.attributes[RseAttr.FTS]
+        return last.dst.rse.attributes[RseAttr.FTS]
