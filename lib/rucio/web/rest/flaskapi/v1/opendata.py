@@ -36,11 +36,14 @@ class OpenDataView(ErrorHandlingMethodView):
 
             limit = request.args.get("limit", default=None, type=int)  # type: ignore
             offset = request.args.get("offset", default=None, type=int)  # type: ignore
-            result = opendata.list_opendata_dids(limit=limit, offset=offset, state=state)
+            # the public endpoint lists the public DIDs only, to everyone
+            issuer = request.environ['issuer'] if not public else None
+            vo = request.environ.get("vo", DEFAULT_VO) if not public else DEFAULT_VO
+            result = opendata.list_opendata_dids(limit=limit, offset=offset, state=state, issuer=issuer, vo=vo)
             result = render_json(**result)
             return Response(result, status=200, mimetype='application/json')
         except AccessDenied as error:
-            return generate_http_error_flask(401, error)
+            return generate_http_error_flask(403, error)
         except Exception as error:
             return generate_http_error_flask(400, error)
 
@@ -49,7 +52,9 @@ class OpenDataView(ErrorHandlingMethodView):
         """
         ---
         summary: List Open Data DIDs
-        description: "Retrieves a list of Open Data DIDs. Supports optional query parameters for pagination and filtering by state."
+        description: |
+          Retrieves a list of Open Data DIDs. Supports optional query parameters for pagination and filtering by state.
+          With RBAC, a DID which is not public is only listed if the account may read it.
         tags:
           - Open Data
         parameters:
@@ -157,12 +162,13 @@ class OpenDataDIDsView(ErrorHandlingMethodView):
                                                include_doi=include_doi,
                                                include_record_id=include_record_id,
                                                include_download_urls=include_download_urls,
+                                               issuer=request.environ['issuer'] if not public else None,
                                                )
 
             result = render_json(**result)
             return Response(result, status=200, mimetype='application/json')
         except AccessDenied as error:
-            return generate_http_error_flask(401, error)
+            return generate_http_error_flask(403, error)
         except OpenDataDataIdentifierNotFound as error:
             return generate_http_error_flask(404, error)
         except Exception as error:
@@ -173,7 +179,9 @@ class OpenDataDIDsView(ErrorHandlingMethodView):
         """
         ---
         summary: Get Open Data DID Information
-        description: "Retrieves detailed Open Data information for the given scope and name. Supports optional query parameters to control the inclusion of files, metadata, and DOI information."
+        description: |
+          Retrieves detailed Open Data information for the given scope and name. Supports optional query parameters to control the inclusion of files, metadata, and DOI information.
+          With RBAC, a DID which is not public is refused unless the account may read it, and only the files it may read are listed.
         tags:
           - Open Data
         parameters:
@@ -362,6 +370,8 @@ class OpenDataDIDsView(ErrorHandlingMethodView):
                         request_time_elapsed_millis: 12.5
           401:
             description: "Access denied: Invalid authentication."
+          403:
+            description: "Access denied: with RBAC, the account may not read the DID, which is not public."
           404:
             description: "Data Identifier not found."
           400:

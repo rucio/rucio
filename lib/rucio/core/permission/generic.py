@@ -166,17 +166,12 @@ def _is_root(issuer) -> bool:
 
 def _use_roles() -> bool:
     """
-    Checks if RBAC is enabled. Every role check of this policy is guarded by it, so that without RBAC this policy
-    behaves as it does in standard Rucio.
-
-    RBAC cannot be enabled yet, whatever the configuration (see :func:`rucio.core.role.is_rbac_enabled`): the
-    gateway does not check nor filter the DIDs by the DID permissions of roles yet, so that enabling it would only
-    change the behaviour of the DID write actions without letting roles grant anything consistently. A policy package
-    must not enable it either.
+    Checks if RBAC is enabled, see :func:`rucio.core.role.is_rbac_enabled`. Every role check of this policy
+    is guarded by it, so that without RBAC this policy behaves as it does in standard Rucio.
 
     :returns: True if roles grant permissions, otherwise False
     """
-    return False
+    return role_core.is_rbac_enabled()
 
 
 def _is_admin(issuer: "InternalAccount", session: "Session") -> bool:
