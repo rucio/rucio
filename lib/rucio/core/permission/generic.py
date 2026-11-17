@@ -12,23 +12,26 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Optional
 
 import rucio.core.scope
-from rucio.common.constants import RseAttr
+from rucio.common.constants import RESERVED_KEYS, RseAttr
+from rucio.common.exception import DataIdentifierNotFound
+from rucio.common.types import InternalAccount, InternalScope
 from rucio.core import role as role_core
 from rucio.core.account import has_account_attribute, list_account_attributes
+from rucio.core.did import get_did, get_metadata_bulk, list_content
 from rucio.core.identity import exist_identity_account
 from rucio.core.lifetime_exception import list_exceptions
+from rucio.core.replica import get_did_from_pfns, get_pfn_to_rse
 from rucio.core.rse import list_rse_attributes
 from rucio.core.rse_expression_parser import parse_expression
-from rucio.db.sqla.constants import IdentityType
+from rucio.db.sqla.constants import DidOperationType, DIDType, IdentityType
 
 if TYPE_CHECKING:
+    from collections.abc import Callable, Iterable, Mapping
 
     from sqlalchemy.orm import Session
-
-    from rucio.common.types import InternalAccount
 
 
 def has_permission(issuer: "InternalAccount", action: str, kwargs: dict[str, Any], session: "Session") -> bool:
@@ -126,8 +129,33 @@ def has_permission(issuer: "InternalAccount", action: str, kwargs: dict[str, Any
             'add_opendata_did': perm_default,
             'update_opendata_did': perm_default,
             'delete_opendata_did': perm_default,
+            'delete_metadata': perm_delete_metadata,
             'list_account_roles': perm_list_account_roles,
-            'list_role_permissions': perm_list_role_permissions}
+            'list_role_permissions': perm_list_role_permissions,
+            'list_dids': perm_read_data,
+            'list_parent_dids': perm_read_data,
+            'get_did': perm_read_data,
+            'get_metadata': perm_read_data,
+            'get_metadata_bulk': perm_read_data,
+            'list_content': perm_read_data,
+            'list_content_history': perm_read_data,
+            'list_files': perm_read_data,
+            'scope_list': perm_read_data,
+            'list_archive_content': perm_read_data,
+            'get_users_following_did': perm_read_data,
+            'add_did_to_followed': perm_read_data,
+            'list_replication_rule_history': perm_read_data,
+            'list_replication_rule_full_history': perm_read_data,
+            'get_replication_rule': perm_read_data,
+            'examine_replication_rule': perm_read_data,
+            'get_dataset_locks': perm_read_data,
+            'get_dataset_locks_bulk': perm_read_data,
+            'list_associated_replication_rules_for_file': perm_read_data,
+            'list_replicas': perm_read_data,
+            'list_dataset_replicas': perm_read_data,
+            'list_dataset_replicas_bulk': perm_read_data,
+            'list_dataset_replicas_vp': perm_read_data,
+            'get_replica_locks_for_rule_id': perm_read_data}
 
     return perm.get(action, perm_default)(issuer=issuer, kwargs=kwargs, session=session)
 
@@ -138,12 +166,17 @@ def _is_root(issuer) -> bool:
 
 def _use_roles() -> bool:
     """
-    Checks if RBAC is enabled, see :func:`rucio.core.role.is_rbac_enabled`. Every role check of this policy
-    is guarded by it, so that without RBAC this policy behaves as it does in standard Rucio.
+    Checks if RBAC is enabled. Every role check of this policy is guarded by it, so that without RBAC this policy
+    behaves as it does in standard Rucio.
+
+    RBAC cannot be enabled yet, whatever the configuration (see :func:`rucio.core.role.is_rbac_enabled`): the
+    gateway does not check nor filter the DIDs by the DID permissions of roles yet, so that enabling it would only
+    change the behaviour of the DID write actions without letting roles grant anything consistently. A policy package
+    must not enable it either.
 
     :returns: True if roles grant permissions, otherwise False
     """
-    return role_core.is_rbac_enabled()
+    return False
 
 
 def _is_admin(issuer: "InternalAccount", session: "Session") -> bool:
@@ -157,6 +190,206 @@ def _is_admin(issuer: "InternalAccount", session: "Session") -> bool:
     """
     return has_account_attribute(account=issuer, key='admin', session=session)\
         or (_use_roles() and role_core.has_account_admin_role(account=issuer, session=session))
+
+
+def _existing_dids(dids: "Iterable[tuple[InternalScope, str]]", session: "Session") -> "set[tuple[InternalScope, str]]":
+    """
+    The DIDs which exist among some, read in bulk rather than one by one.
+
+    :param dids: The DIDs, as (scope, name), with an internal scope.
+    :param session: The DB session to use
+    :returns: The DIDs which exist, as (scope, name)
+    """
+    wanted = [{'scope': scope, 'name': name} for scope, name in dids]
+    if not wanted:
+        return set()
+    return {(did['scope'], did['name']) for did in get_metadata_bulk(wanted, session=session)}
+
+
+def _scope_owner_check(issuer: "InternalAccount", session: "Session") -> "Callable[[InternalScope], bool]":
+    """
+    Builds a callable telling whether an account owns a scope, see :func:`rucio.core.scope.is_scope_owner`, which looks
+    each scope up once, for the checks of many DIDs.
+
+    :param issuer: Account identifier which issues the command.
+    :param session: The DB session to use
+    :returns: The callable, taking an internal scope
+    """
+    owned: dict["InternalScope", bool] = {}
+
+    def owns(scope: "InternalScope") -> bool:
+        if scope not in owned:
+            owned[scope] = rucio.core.scope.is_scope_owner(scope=scope, account=issuer, session=session)
+        return owned[scope]
+
+    return owns
+
+
+def _internal_dids(issuer: "InternalAccount", dids: "Iterable[Mapping[str, Any]]") -> "list[tuple[InternalScope, str]]":
+    """
+    The DIDs given as dictionaries with a 'scope' and a 'name', as (scope, name), with an internal scope.
+
+    The gateway turns the scopes of the top-level DIDs of the permission arguments ('dids', 'attachments') into
+    internal scopes, but not those nested in them: the DIDs of an attachment, the content of each DID of `add_dids`
+    and the replicas declared suspicious keep their external scope, which is resolved here in the VO of the issuer.
+
+    :param issuer: Account identifier which issues the command.
+    :param dids: The DIDs, each with an internal or an external scope.
+    :returns: The DIDs, in the order they are given.
+    """
+    return [(did['scope'] if isinstance(did['scope'], InternalScope) else InternalScope(did['scope'], vo=issuer.vo), did['name'])
+            for did in dids]
+
+
+# ----- Ownership -----
+
+
+def _is_did_owner(issuer: "InternalAccount", scope: "InternalScope", name: str, session: "Session") -> bool:
+    """
+    Tells whether an account owns an existing DID: it is the account of the DID. Owning a DID grants nothing by itself,
+    see :func:`_rbac_can_alter_did`.
+
+    :param issuer: Account identifier which issues the command.
+    :param scope: The scope of the DID.
+    :param name: The name of the DID.
+    :param session: The DB session to use.
+    :returns: True if the account owns the DID, otherwise False (also if it does not exist)
+    """
+    try:
+        return get_did(scope=scope, name=name, session=session)['account'] == issuer
+    except DataIdentifierNotFound:
+        return False
+
+
+def _new_did_owner(issuer: "InternalAccount", kwargs: "Mapping[str, Any]") -> "InternalAccount":
+    """
+    The account a DID created with the permission arguments of `add_did` or of a DID of `add_dids` will belong to: its
+    'account', the issuer if none is given.
+
+    The gateway turns the 'account' of `add_did` into an InternalAccount even when none is given (see
+    :func:`rucio.gateway.permission.has_permission`): an account without external name then stands for no account. The
+    'account' of a DID of `add_dids` is left as given, an external name or nothing.
+
+    :param issuer: Account identifier which issues the command.
+    :param kwargs: The permission arguments of the new DID.
+    :returns: The future owner of the DID.
+    """
+    owner = kwargs.get('account')
+    if isinstance(owner, InternalAccount):
+        return issuer if owner.external is None else owner
+    return InternalAccount(owner, vo=issuer.vo) if owner else issuer
+
+
+# ----- RBAC helpers -----
+
+# The callers check whether RBAC is enabled, see `_use_roles`.
+
+
+def _rbac_can_alter_did(issuer: "InternalAccount", scope: "InternalScope", name: str, session: "Session") -> bool:
+    """
+    Checks if RBAC grants an account to alter an existing DID: to overwrite it, remove content from it or delete
+    it. It requires DELETE on the DID, or WRITE on it for its owner (see :func:`_is_did_owner`), see
+    :func:`rucio.core.role.has_did_permission`. WRITE alone only adds DIDs and content, so that an account may still
+    alter and remove the DIDs it created. Withdrawing WRITE on a DID from its owner also withdraws this. WRITE includes
+    READ, so ownership adds nothing to reading a DID.
+
+    The owner of the scope is not checked here: like in standard Rucio, the permission functions check it on their own,
+    see :func:`rucio.core.scope.is_scope_owner`.
+
+    :param issuer: Account identifier which issues the command.
+    :param scope: The scope of the DID.
+    :param name: The name of the DID.
+    :param session: The DB session to use.
+    :returns: True if RBAC grants it, otherwise False
+    """
+    def grants(operation: DidOperationType) -> bool:
+        return role_core.has_did_permission(issuer, scope, name, operation, session=session)
+
+    return grants(DidOperationType.DELETE) or (grants(DidOperationType.WRITE) and _is_did_owner(issuer, scope, name, session))
+
+
+def _rbac_can_attach_dids(issuer: "InternalAccount", dids: "Iterable[Mapping[str, Any]]", registered: bool, session: "Session",
+                          owner: "Optional[InternalAccount]" = None) -> bool:
+    """
+    Checks if RBAC grants an account to attach DIDs to a collection, whoever may write on the collection itself:
+    reading each of them, owning its scope or READ on it. When they are registered
+    on an RSE along with the attachment (`registered`), a file which does not exist yet is created, which requires
+    owning its scope or WRITE on it instead. Like a DID created through WRITE (see :func:`perm_add_did`), such a file
+    must then belong to the account itself: its 'account', or `owner` without one.
+
+    :param issuer: Account identifier which issues the command.
+    :param dids: The attached DIDs, each with its 'scope' and 'name'.
+    :param registered: Whether the attached files are registered on an RSE.
+    :param session: The DB session to use
+    :param owner: The account the new files belong to unless they give their own 'account', the issuer by default.
+    :returns: True if RBAC grants every DID, otherwise False
+    """
+    dids = list(dids)
+    internal_dids = _internal_dids(issuer, dids)
+    owns_scope = _scope_owner_check(issuer, session)
+    existing = _existing_dids([did for did in internal_dids if not owns_scope(did[0])], session) if registered else set()
+    for did, (scope, name) in zip(dids, internal_dids):
+        if owns_scope(scope):
+            continue
+        if registered and (scope, name) not in existing:
+            if _new_did_owner(owner or issuer, did) != issuer \
+                    or not role_core.has_did_permission(issuer, scope, name, DidOperationType.WRITE, session=session):
+                return False
+        elif not role_core.has_did_permission(issuer, scope, name, DidOperationType.READ, session=session):
+            return False
+    return True
+
+
+def _rbac_can_replicate_dids(issuer: "InternalAccount", dids: "Iterable[Mapping[str, Any]]", session: "Session") -> bool:
+    """
+    Checks if RBAC grants an account to replicate DIDs with a rule: a rule copies the whole content of a collection,
+    recursively, so the account must read every DID it copies: each DID given and, if it exists, all its content,
+    containers, datasets and files. A DID is read by owning its scope or with READ on it: owning the DID adds nothing,
+    see :func:`_rbac_can_alter_did`.
+
+    The content is the one the DIDs have when this is checked: what is attached later to a collection the rule is on
+    is replicated by the rule without being checked.
+
+    :param issuer: Account identifier which issues the command.
+    :param dids: The DIDs, each with its 'scope' and 'name'.
+    :param session: The DB session to use
+    :returns: True if RBAC grants every DID and all their content, otherwise False
+    """
+    # The DID permissions of the roles are read once, not once per DID of the content.
+    did_access = role_core.DidAccess(issuer, session=session)
+    owned_scopes: dict["InternalScope", bool] = {}
+
+    def reads(scope: "InternalScope", name: str) -> bool:
+        if scope not in owned_scopes:
+            owned_scopes[scope] = rucio.core.scope.is_scope_owner(scope=scope, account=issuer, session=session)
+        return owned_scopes[scope] or did_access.grants(scope, name, DidOperationType.READ)
+
+    # The type of the DIDs given is not known: each is listed, a file having no content.
+    seen = set(_internal_dids(issuer, dids))
+    if not all(reads(scope, name) for scope, name in seen):
+        return False
+    to_list = list(seen)
+    while to_list:
+        scope, name = to_list.pop()
+        try:
+            children = list(list_content(scope=scope, name=name, session=session))
+        except DataIdentifierNotFound:
+            # A DID which does not exist yet has no content; the rule itself fails on it later.
+            continue
+        for child in children:
+            did = (child['scope'], child['name'])
+            if did in seen:
+                continue
+            seen.add(did)
+            if not reads(*did):
+                return False
+            # Only the collections have content: listing a file would only query the database for nothing.
+            if child['type'] in (DIDType.CONTAINER, DIDType.DATASET):
+                to_list.append(did)
+    return True
+
+
+# ----- Permission functions -----
 
 
 def perm_default(issuer: "InternalAccount", kwargs: dict[str, Any], session: "Session") -> bool:
@@ -205,7 +438,9 @@ def perm_add_rule(issuer: "InternalAccount", kwargs: dict[str, Any], session: "S
     :returns: True if account is allowed, otherwise False
     """
     if kwargs['account'] == issuer and not kwargs['locked']:
-        return True
+        # With RBAC, a rule copies data, so it requires to read every DID it is on and all their content, see :func:`_rbac_can_replicate_dids`.
+        return not _use_roles() or _is_root(issuer) or _is_admin(issuer, session)\
+            or _rbac_can_replicate_dids(issuer, kwargs['dids'], session)
     if _is_root(issuer) or _is_admin(issuer, session):
         return True
     return False
@@ -417,16 +652,40 @@ def perm_add_did(issuer: "InternalAccount", kwargs: dict[str, Any], session: "Se
     :param session: The DB session to use
     :returns: True if account is allowed, otherwise False
     """
+    if _is_root(issuer) or _is_admin(issuer, session):
+        return True
     # Check the accounts of the issued rules
-    if not _is_root(issuer) and not _is_admin(issuer, session):
-        for rule in kwargs.get('rules', []):
-            if rule['account'] != issuer:
-                return False
+    for rule in kwargs.get('rules', []):
+        if rule['account'] != issuer:
+            return False
 
-    return _is_root(issuer)\
-        or _is_admin(issuer, session)\
-        or rucio.core.scope.is_scope_owner(scope=kwargs['scope'], account=issuer, session=session)\
-        or kwargs['scope'].external == 'mock'
+    scope = kwargs['scope']
+    owns_scope = rucio.core.scope.is_scope_owner(scope=scope, account=issuer, session=session)
+    if not _use_roles():
+        return owns_scope or scope.external == 'mock'
+
+    name = kwargs.get('name')
+    if not owns_scope:
+        if scope.external != 'mock':
+            # Outside the scope 'mock', which every account may create DIDs in, WRITE on a DID grants to create it for
+            # the account itself, which will then alter it as its owner (see :func:`_rbac_can_alter_did`). Creating
+            # DIDs for other accounts is left to root, admins and the owner of the scope, as in standard Rucio.
+            if _new_did_owner(issuer, kwargs) != issuer or not role_core.has_did_permission(issuer, scope, name, DidOperationType.WRITE, session=session):
+                return False
+            # Its metadata is set by its future owner, which may set the keys it could set on it once created: not those
+            # Rucio reserves, which the gateway refuses on an existing DID but not on creation. A role grants WRITE on DID
+            # patterns, which e.g. 'name' would let the new DID leave.
+            if set(kwargs.get('meta') or {}) & set(RESERVED_KEYS):
+                return False
+        # Its rules require to read it, like any rule, see :func:`perm_add_rule`: WRITE on it includes READ.
+        if kwargs.get('rules') and not role_core.has_did_permission(issuer, scope, name, DidOperationType.READ, session=session):
+            return False
+
+    # Its content must be attachable, whatever lets the account create it, see :func:`_rbac_can_attach_dids`. Its rules
+    # copy that content, recursively, which must then be readable too, see :func:`_rbac_can_replicate_dids`.
+    content = kwargs.get('dids') or []
+    return _rbac_can_attach_dids(issuer, content, bool(kwargs.get('rse_id')), session, owner=_new_did_owner(issuer, kwargs))\
+        and (not kwargs.get('rules') or _rbac_can_replicate_dids(issuer, content, session))
 
 
 def perm_add_dids(issuer: "InternalAccount", kwargs: dict[str, Any], session: "Session") -> bool:
@@ -451,10 +710,16 @@ def perm_attach_dids(issuer: "InternalAccount", kwargs: dict[str, Any], session:
     :param session: The DB session to use
     :returns: True if account is allowed, otherwise False
     """
-    return _is_root(issuer)\
-        or _is_admin(issuer, session)\
-        or rucio.core.scope.is_scope_owner(scope=kwargs['scope'], account=issuer, session=session)\
-        or kwargs['scope'].external == 'mock'
+    if _is_root(issuer) or _is_admin(issuer, session):
+        return True
+    allowed = rucio.core.scope.is_scope_owner(scope=kwargs['scope'], account=issuer, session=session)\
+        or kwargs['scope'].external == 'mock'\
+        or (_use_roles() and role_core.has_did_permission(issuer, kwargs['scope'], kwargs['name'], DidOperationType.WRITE, session=session))
+    # With RBAC, the attached DIDs are checked whatever lets the account write into the collection.
+    attachment = kwargs['attachment']
+    # The new files registered with it belong to the 'account' of the attachment, the issuer without one.
+    return allowed and (not _use_roles() or _rbac_can_attach_dids(issuer, attachment.get('dids', []), bool(attachment.get('rse_id')), session,
+                                                                  owner=_new_did_owner(issuer, attachment)))
 
 
 def perm_attach_dids_to_dids(issuer: "InternalAccount", kwargs: dict[str, Any], session: "Session") -> bool:
@@ -468,14 +733,13 @@ def perm_attach_dids_to_dids(issuer: "InternalAccount", kwargs: dict[str, Any], 
     """
     if _is_root(issuer) or _is_admin(issuer, session):
         return True
-    else:
-        attachments = kwargs['attachments']
-        scopes = [did['scope'] for did in attachments]
-        scopes = list(set(scopes))
-        for scope in scopes:
-            if not rucio.core.scope.is_scope_owner(scope, issuer, session=session):
-                return False
-        return True
+    for attachment in kwargs['attachments']:
+        allowed = rucio.core.scope.is_scope_owner(attachment['scope'], issuer, session=session)\
+            or (_use_roles() and role_core.has_did_permission(issuer, attachment['scope'], attachment['name'], DidOperationType.WRITE, session=session))
+        # With RBAC, the attached DIDs are checked whatever lets the account write into the collection.
+        if not allowed or (_use_roles() and not _rbac_can_attach_dids(issuer, attachment.get('dids', []), bool(attachment.get('rse_id')), session)):
+            return False
+    return True
 
 
 def perm_create_did_sample(issuer: "InternalAccount", kwargs: dict[str, Any], session: "Session") -> bool:
@@ -490,7 +754,8 @@ def perm_create_did_sample(issuer: "InternalAccount", kwargs: dict[str, Any], se
     return _is_root(issuer)\
         or _is_admin(issuer, session)\
         or rucio.core.scope.is_scope_owner(scope=kwargs['scope'], account=issuer, session=session)\
-        or kwargs['scope'].external == 'mock'
+        or kwargs['scope'].external == 'mock'\
+        or (_use_roles() and role_core.has_did_permission(issuer, kwargs['scope'], kwargs.get('name'), DidOperationType.WRITE, session=session))
 
 
 def perm_del_rule(issuer: "InternalAccount", kwargs: dict[str, Any], session: "Session") -> bool:
@@ -587,7 +852,15 @@ def perm_detach_dids(issuer: "InternalAccount", kwargs: dict[str, Any], session:
     :param session: The DB session to use
     :returns: True if account is allowed, otherwise False
     """
-    return perm_attach_dids(issuer, kwargs, session=session)
+    # With RBAC, unlike attaching, detaching removes content, which alters the collection (see :func:`_rbac_can_alter_did`):
+    # this removes any content, WRITE on the collection only the DIDs the account may alter themselves.
+    return _is_root(issuer)\
+        or _is_admin(issuer, session)\
+        or rucio.core.scope.is_scope_owner(scope=kwargs['scope'], account=issuer, session=session)\
+        or kwargs['scope'].external == 'mock'\
+        or (_use_roles() and (_rbac_can_alter_did(issuer, kwargs['scope'], kwargs['name'], session)
+                              or (role_core.has_did_permission(issuer, kwargs['scope'], kwargs['name'], DidOperationType.WRITE, session=session)
+                                  and all(_rbac_can_alter_did(issuer, scope, name, session) for scope, name in _internal_dids(issuer, kwargs['dids'])))))
 
 
 def perm_set_metadata_bulk(issuer: "InternalAccount", kwargs: dict[str, Any], session: "Session") -> bool:
@@ -599,7 +872,10 @@ def perm_set_metadata_bulk(issuer: "InternalAccount", kwargs: dict[str, Any], se
     :param session: The DB session to use
     :returns: True if account is allowed, otherwise False
     """
-    return _is_root(issuer) or _is_admin(issuer, session) or rucio.core.scope.is_scope_owner(scope=kwargs['scope'], account=issuer, session=session)
+    # With RBAC, setting metadata alters the DID, see :func:`_rbac_can_alter_did`. A recursive update, which rewrites
+    # the metadata of the whole content, is granted by no role.
+    return _is_root(issuer) or _is_admin(issuer, session) or rucio.core.scope.is_scope_owner(scope=kwargs['scope'], account=issuer, session=session)\
+        or (_use_roles() and not kwargs.get('recursive') and _rbac_can_alter_did(issuer, kwargs['scope'], kwargs['name'], session))
 
 
 def perm_set_metadata(issuer: "InternalAccount", kwargs: dict[str, Any], session: "Session") -> bool:
@@ -611,12 +887,17 @@ def perm_set_metadata(issuer: "InternalAccount", kwargs: dict[str, Any], session
     :param session: The DB session to use
     :returns: True if account is allowed, otherwise False
     """
-    return _is_root(issuer) or _is_admin(issuer, session) or rucio.core.scope.is_scope_owner(scope=kwargs['scope'], account=issuer, session=session)
+    # With RBAC, setting metadata alters the DID, see :func:`_rbac_can_alter_did`. A recursive update, which rewrites
+    # the metadata of the whole content, is granted by no role.
+    return _is_root(issuer) or _is_admin(issuer, session) or rucio.core.scope.is_scope_owner(scope=kwargs['scope'], account=issuer, session=session)\
+        or (_use_roles() and not kwargs.get('recursive') and _rbac_can_alter_did(issuer, kwargs['scope'], kwargs['name'], session))
 
 
 def perm_set_status(issuer: "InternalAccount", kwargs: dict[str, Any], session: "Session") -> bool:
     """
     Checks if an account can set status on an data identifier.
+
+    With RBAC, setting the status alters the DID, like the owner of its scope may, see :func:`_rbac_can_alter_did`.
 
     :param issuer: Account identifier which issues the command.
     :param kwargs: List of arguments for the action.
@@ -627,7 +908,8 @@ def perm_set_status(issuer: "InternalAccount", kwargs: dict[str, Any], session: 
         if not _is_root(issuer) and not _is_admin(issuer, session):
             return False
 
-    return _is_root(issuer) or _is_admin(issuer, session) or rucio.core.scope.is_scope_owner(scope=kwargs['scope'], account=issuer, session=session)
+    return _is_root(issuer) or _is_admin(issuer, session) or rucio.core.scope.is_scope_owner(scope=kwargs['scope'], account=issuer, session=session)\
+        or (_use_roles() and _rbac_can_alter_did(issuer, kwargs['scope'], kwargs['name'], session))
 
 
 def perm_add_protocol(issuer: "InternalAccount", kwargs: dict[str, Any], session: "Session") -> bool:
@@ -682,11 +964,41 @@ def perm_declare_suspicious_file_replicas(issuer: "InternalAccount", kwargs: dic
     """
     Checks if an account can declare suspicious file replicas.
 
+    Every account can, unless RBAC is enabled: the declaration acts on the replicas, and its result tells whether each
+    of them exists, so it then requires to read the data of the DID of each replica ('pfns'): owning its scope, or READ
+    on it. A PFN which does not resolve to a DID is refused the same way, so that a
+    hidden DID cannot be told from a missing one. A PFN which matches no RSE tells nothing about a DID, and is left to
+    the declaration to report.
+
     :param issuer: Account identifier which issues the command.
     :param kwargs: List of arguments for the action.
     :param session: The DB session to use
     :returns: True if account is allowed, otherwise False
     """
+    if not _use_roles() or _is_root(issuer) or _is_admin(issuer, session):
+        return True
+    # The replicas are given either as PFNs, or as dictionaries with a 'scope', a 'name' and an 'rse_id'.
+    pfns = kwargs.get('pfns') or []
+    if pfns and isinstance(pfns[0], str):
+        _, pfns_by_rse, _ = get_pfn_to_rse(pfns, vo=issuer.vo, session=session)
+        located = [pfn for rse_pfns in pfns_by_rse.values() for pfn in rse_pfns]
+        resolved: dict[str, dict[str, Any]] = {}
+        if located:
+            for item in get_did_from_pfns(pfns=located, vo=issuer.vo, session=session):
+                resolved.update(item)
+        if not all(pfn in resolved for pfn in located):
+            return False
+        dids = [(resolved[pfn]['scope'], resolved[pfn]['name']) for pfn in located]
+    else:
+        dids = _internal_dids(issuer, pfns)
+
+    did_access = role_core.DidAccess(issuer, session=session)
+    owned_scopes: dict[InternalScope, bool] = {}
+    for scope, name in dids:
+        if scope not in owned_scopes:
+            owned_scopes[scope] = rucio.core.scope.is_scope_owner(scope=scope, account=issuer, session=session)
+        if not (owned_scopes[scope] or did_access.grants(scope, name, DidOperationType.READ)):
+            return False
     return True
 
 
@@ -699,12 +1011,27 @@ def perm_add_replicas(issuer: "InternalAccount", kwargs: dict[str, Any], session
     :param session: The DB session to use
     :returns: True if account is allowed, otherwise False
     """
-    return str(kwargs.get('rse', '')).endswith('SCRATCHDISK')\
+    if _is_root(issuer) or _is_admin(issuer, session):
+        return True
+    user_rse = str(kwargs.get('rse', '')).endswith('SCRATCHDISK')\
         or str(kwargs.get('rse', '')).endswith('USERDISK')\
         or str(kwargs.get('rse', '')).endswith('MOCK')\
-        or str(kwargs.get('rse', '')).endswith('LOCALGROUPDISK')\
-        or _is_root(issuer)\
-        or _is_admin(issuer, session)
+        or str(kwargs.get('rse', '')).endswith('LOCALGROUPDISK')
+    if not user_rse or not _use_roles():
+        return user_rse
+    # With RBAC, a replica of an existing file, given in 'dids', only copies data, which requires to read the file: owning
+    # its scope, or READ on it. A file which does not exist yet is created along with its replica, which the
+    # gateway checks as the creation of a DID ('add_dids'). Without the DIDs, READ is required on the 'scopes' of the files.
+    if not kwargs.get('dids'):
+        scopes = {scope if isinstance(scope, InternalScope) else InternalScope(scope, vo=issuer.vo) for scope in kwargs.get('scopes') or []}
+        return all(rucio.core.scope.is_scope_owner(scope=scope, account=issuer, session=session)
+                   or role_core.has_did_permission(issuer, scope, None, DidOperationType.READ, session=session)
+                   for scope in scopes)
+    owns_scope = _scope_owner_check(issuer, session)
+    others = [(scope, name) for scope, name in _internal_dids(issuer, kwargs['dids']) if not owns_scope(scope)]
+    existing = _existing_dids(others, session)
+    return all(role_core.has_did_permission(issuer, scope, name, DidOperationType.READ, session=session)
+               for scope, name in others if (scope, name) in existing)
 
 
 def perm_skip_availability_check(issuer: "InternalAccount", kwargs: dict[str, Any], session: "Session") -> bool:
@@ -783,12 +1110,16 @@ def perm_get_request_by_did(issuer: "InternalAccount", kwargs: dict[str, Any], s
     """
     Checks if an account can get a request by DID.
 
+    Every account can, unless RBAC is enabled: a transfer request tells where the replica of the DID comes from and
+    goes to, its source and destination URLs included, so it then requires to read the data of the DID like its
+    replicas do, see :func:`perm_read_data`.
+
     :param issuer: Account identifier which issues the command.
     :param kwargs: List of arguments for the action.
     :param session: The DB session to use
     :returns: True if account is allowed, otherwise False
     """
-    return True
+    return perm_read_data(issuer, kwargs, session)
 
 
 def perm_get_request_history_by_did(issuer: "InternalAccount", kwargs: dict[str, Any], session: "Session") -> bool:
@@ -1165,6 +1496,26 @@ def perm_delete_transfer_limit(issuer: "InternalAccount", kwargs: dict[str, Any]
     return _is_root(issuer) or _is_admin(issuer, session)
 
 
+def perm_delete_metadata(issuer: "InternalAccount", kwargs: dict[str, Any], session: "Session") -> bool:
+    """
+    Checks if an account can delete a metadata key of a data identifier.
+
+    Every account can, unless RBAC is enabled.
+
+    With RBAC, it alters the DID: owning its scope, or altering the DID through the roles, see :func:`_rbac_can_alter_did`.
+
+    :param issuer: Account identifier which issues the command.
+    :param kwargs: List of arguments for the action.
+    :param session: The DB session to use
+    :returns: True if account is allowed, otherwise False
+    """
+    if not _use_roles() or _is_root(issuer) or _is_admin(issuer, session):
+        return True
+    scope, name = kwargs['scope'], kwargs['name']
+    return rucio.core.scope.is_scope_owner(scope=scope, account=issuer, session=session)\
+        or _rbac_can_alter_did(issuer, scope, name, session)
+
+
 def perm_list_account_roles(issuer: "InternalAccount", kwargs: dict[str, Any], session: "Session") -> bool:
     """
     Checks if an account can list the roles assigned to an account. An account can list its own roles.
@@ -1188,3 +1539,89 @@ def perm_list_role_permissions(issuer: "InternalAccount", kwargs: dict[str, Any]
     """
     return _is_root(issuer) or _is_admin(issuer, session)\
         or role_core.has_account_active_role(account=issuer, role=kwargs['role'], session=session)
+
+
+def perm_read_data(issuer: "InternalAccount", kwargs: dict[str, Any], session: "Session") -> bool:
+    """
+    Checks if an account can read the data of a scope: the replicas of its DIDs, with their PFNs, which allow
+    to download them. Every account can read every scope, unless RBAC is enabled: it then requires to read the DID
+    the action names ('name'): owning its scope, or READ on it. An action naming no
+    DID (a listing of the scope) only requires to own the scope or READ on some DIDs of the scope, see
+    :func:`rucio.core.role.has_any_scope_prefix_access`: the gateway then filters what it returns per DID, see
+    :func:`did_filter`.
+
+    :param issuer: Account identifier which issues the command.
+    :param kwargs: List of arguments for the action.
+    :param session: The DB session to use
+    :returns: True if account is allowed, otherwise False
+    """
+    if not _use_roles() or _is_root(issuer) or _is_admin(issuer, session):
+        return True
+    scope, name = kwargs['scope'], kwargs.get('name')
+    if rucio.core.scope.is_scope_owner(scope=scope, account=issuer, session=session):
+        return True
+    if name:
+        return role_core.has_did_permission(issuer, scope, name, DidOperationType.READ, session=session)
+    return role_core.has_any_scope_prefix_access(account=issuer, scope=scope, operation=DidOperationType.READ, session=session)
+
+
+# ----- Listing filters -----
+#
+# The gateway filters a listing item by item, with a callable built once for the listing, see
+# `rucio.core.permission.did_filter`: deciding every item through `has_permission` would query the database for each
+# of them. A callable decides an item as the permission functions decide it for a single DID or scope (root, admins,
+# the owner of the scope, the roles, see :func:`perm_read_data`), from the roles of the account
+# read once, see :class:`rucio.core.role.DidAccess`.
+
+
+def is_listing_filtered(issuer: "InternalAccount", action: str, session: "Session") -> bool:
+    """
+    Checks if a listing is filtered for an account: only with RBAC. A policy package overriding the listing filters
+    may decide it per listing, from its filter.
+
+    :param issuer: Account identifier which issues the command.
+    :param action: The filter of the listing, e.g. 'list_dids'.
+    :param session: The DB session to use
+    :returns: True if the listing is filtered, otherwise False
+    """
+    return _use_roles()
+
+
+def did_filter(issuer: "InternalAccount", action: str, session: "Session") -> "Callable[[Optional[InternalScope], Optional[str]], bool]":
+    """
+    Builds a callable telling whether an account may see a DID, or without a name a scope, to filter a listing.
+
+    Root, admins and the owner of the scope may, and so may an account a role grants READ on the whole scope, or on the
+    DID itself (see :func:`rucio.core.role.has_did_permission`). Without a name, a role granting READ on some DIDs of
+    the scope is enough (see :meth:`rucio.core.role.DidAccess.grants_some_did`), as :func:`perm_read_data` decides it
+    for a scope: a scope is visible as soon as some of its DIDs are. The DIDs are decided one by one, so that a long
+    listing is not kept in memory.
+
+    :param issuer: Account identifier which issues the command.
+    :param action: The filter of the listing, see :func:`is_listing_filtered`.
+    :param session: The DB session to use
+    :returns: A callable taking a scope and a name, or None for the scope itself, returning True if the account may
+              see it: everything if the listing is not filtered, otherwise never a scope that is None or not an
+              InternalScope.
+    """
+    if not is_listing_filtered(issuer, action, session):
+        return lambda scope, name: True
+
+    privileged = _is_root(issuer) or _is_admin(issuer, session)
+    did_access = role_core.DidAccess(issuer, session=session)
+    owned_scopes: dict[InternalScope, bool] = {}
+
+    def _can_access(scope: "Optional[InternalScope]", name: Optional[str]) -> bool:
+        if not isinstance(scope, InternalScope):
+            return False
+        if privileged or did_access.grants(scope, None, DidOperationType.READ):
+            return True
+        if scope not in owned_scopes:
+            owned_scopes[scope] = rucio.core.scope.is_scope_owner(scope=scope, account=issuer, session=session)
+        if owned_scopes[scope]:
+            return True
+        if name is None:
+            return did_access.grants_some_did(scope, DidOperationType.READ)
+        return did_access.grants(scope, name, DidOperationType.READ)
+
+    return _can_access
