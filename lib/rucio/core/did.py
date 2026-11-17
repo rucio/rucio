@@ -40,7 +40,7 @@ from rucio.db.sqla.session import read_session, stream_session, transactional_se
 from rucio.db.sqla.util import temp_table_mngr
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Iterator, Mapping, Sequence
+    from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 
     from sqlalchemy.orm import Session
     from sqlalchemy.sql._typing import ColumnExpressionArgument
@@ -2133,6 +2133,7 @@ def get_metadata_bulk(
     dids: list["Mapping[Any, Any]"],
     inherit: bool = False,
     plugin: str = 'DID_COLUMN',
+    can_access: Optional["Callable[[InternalScope, str], bool]"] = None,
     *,
     session: "Session"
 ) -> "Iterator[dict[str, Any]]":
@@ -2141,6 +2142,8 @@ def get_metadata_bulk(
     :param dids:               A list of DIDs.
     :param inherit:            A boolean. If set to true, the metadata of the parent are concatenated.
     :param plugin:             A string. The metadata plugin to use or 'ALL' for all.
+    :param can_access:         With `inherit`, tells whether the metadata of a parent may be inherited: a parent for
+                               which it returns False is left out, and so are its own parents. All of them by default.
     :param session:            The database session in use.
     """
     if inherit:
@@ -2159,6 +2162,8 @@ def get_metadata_bulk(
                 name = did['name']
                 child_scope = did['child_scope']
                 child_name = did['child_name']
+                if can_access is not None and not can_access(scope, name):
+                    continue
                 if (scope, name) not in unique_dids:
                     unique_dids.append((scope, name))
                 if (scope, name) not in parents:
@@ -2514,6 +2519,7 @@ def create_did_sample(
     output_name: str,
     account: "InternalAccount",
     nbfiles: str,
+    can_access: Optional["Callable[[InternalScope, str], bool]"] = None,
     *,
     session: "Session"
 ) -> None:
@@ -2526,9 +2532,11 @@ def create_did_sample(
     :param output_name: The name of the output dataset.
     :param account: The account.
     :param nbfiles: The number of files to register in the output dataset.
+    :param can_access: Tells whether a file of the input collection may be sampled. All of them by default.
     :param session: The database session in use.
     """
-    files = [did for did in list_files(scope=input_scope, name=input_name, long=False, session=session)]
+    files = [did for did in list_files(scope=input_scope, name=input_name, long=False, session=session)
+             if can_access is None or can_access(did['scope'], did['name'])]
     random.shuffle(files)
     output_files = files[:int(nbfiles)]
     add_did(scope=output_scope, name=output_name, did_type=DIDType.DATASET, account=account, statuses={}, meta=[], rules=[], lifetime=None, dids=output_files, rse_id=None, session=session)

@@ -56,7 +56,7 @@ from rucio.db.sqla.util import temp_table_mngr
 from rucio.rse import rsemanager as rsemgr
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Iterator, Mapping, Sequence
+    from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 
     from sqlalchemy.engine import Row
     from sqlalchemy.orm import Session
@@ -80,6 +80,7 @@ def get_bad_replicas_summary(
     to_date: Optional[datetime] = None,
     filter_: Optional[dict[str, Any]] = None,
     *,
+    by_did: bool = False,
     session: "Session"
 ) -> list[dict[str, Any]]:
     """
@@ -88,6 +89,7 @@ def get_bad_replicas_summary(
     :param from_date: The start date.
     :param to_date: The end date.
     :param filter_: Dictionary of attributes by which the RSE results should be filtered. e.g.: {'availability_write': True}
+    :param by_did: If True, the summary is also broken down by DID, and each incident holds its 'scope' and 'name'.
     :param session: The database session in use.
     """
     result = []
@@ -110,12 +112,13 @@ def get_bad_replicas_summary(
     else:
         to_days = func.strftime(models.BadReplica.created_at, '%Y-%m-%d')
 
+    columns = [to_days, models.BadReplica.rse_id, models.BadReplica.state, models.BadReplica.reason]
+    if by_did:
+        columns += [models.BadReplica.scope, models.BadReplica.name]
+
     stmt = select(
         func.count(),
-        to_days,
-        models.BadReplica.rse_id,
-        models.BadReplica.state,
-        models.BadReplica.reason
+        *columns
     ).select_from(
         models.BadReplica
     )
@@ -126,11 +129,11 @@ def get_bad_replicas_summary(
         stmt = stmt.where(models.BadReplica.created_at > from_date)
     if to_date:
         stmt = stmt.where(models.BadReplica.created_at < to_date)
-    stmt = stmt.group_by(to_days, models.BadReplica.rse_id, models.BadReplica.reason, models.BadReplica.state)
-    for count, to_days, rse_id, state, reason in session.execute(stmt):
-        if (rse_id, to_days, reason) not in incidents:
-            incidents[(rse_id, to_days, reason)] = {}
-        incidents[(rse_id, to_days, reason)][str(state.name)] = count
+    stmt = stmt.group_by(*columns)
+    for count, to_days, rse_id, state, reason, *did in session.execute(stmt):
+        if (rse_id, to_days, reason, *did) not in incidents:
+            incidents[(rse_id, to_days, reason, *did)] = {}
+        incidents[(rse_id, to_days, reason, *did)][str(state.name)] = count
 
     for incident in incidents:
         res = incidents[incident]
@@ -138,6 +141,8 @@ def get_bad_replicas_summary(
         res['rse'] = get_rse_name(rse_id=incident[0], session=session)
         res['created_at'] = incident[1]
         res['reason'] = incident[2]
+        if by_did:
+            res['scope'], res['name'] = incident[3], incident[4]
         result.append(res)
 
     return result
@@ -289,18 +294,34 @@ def list_bad_replicas_status(
             else:
                 result.append({'scope': badfile.scope, 'name': badfile.name, 'rse': get_rse_name(rse_id=badfile.rse_id, session=session), 'rse_id': badfile.rse_id, 'state': badfile.state, 'created_at': badfile.created_at, 'updated_at': badfile.updated_at})
     if list_pfns:
-        reps = []
-        for rep in list_replicas(result, schemes=None, unavailable=False, request_id=None, ignore_availability=True, all_states=True, session=session):
-            pfn = None
-            if rse_id in rep['rses'] and rep['rses'][rse_id]:
-                pfn = rep['rses'][rse_id][0]
-                if pfn and pfn not in reps:
-                    reps.append(pfn)
-            else:
-                reps.extend([item for row in rep['rses'].values() for item in row])
-        list(set(reps))
-        result = reps
+        result = list_bad_replicas_pfns(result, rse_id=rse_id, session=session)
     return result
+
+
+@read_session
+def list_bad_replicas_pfns(
+    replicas: "Sequence[dict[str, Any]]",
+    rse_id: Optional[str] = None,
+    *,
+    session: "Session"
+) -> list[str]:
+    """
+    List the PFNs of bad file replicas, as list_bad_replicas_status does with list_pfns.
+    :param replicas: The bad file replicas, as returned by list_bad_replicas_status without list_pfns.
+    :param rse_id: The RSE id. If given, only the first PFN on this RSE is listed for a replica found on it, otherwise all its PFNs are listed.
+    :param session: The database session in use.
+    """
+    reps = []
+    for rep in list_replicas(replicas, schemes=None, unavailable=False, request_id=None, ignore_availability=True, all_states=True, session=session):
+        pfn = None
+        if rse_id in rep['rses'] and rep['rses'][rse_id]:
+            pfn = rep['rses'][rse_id][0]
+            if pfn and pfn not in reps:
+                reps.append(pfn)
+        else:
+            reps.extend([item for row in rep['rses'].values() for item in row])
+    list(set(reps))
+    return reps
 
 
 @transactional_session
@@ -1031,6 +1052,7 @@ def _list_replicas(
         filters: dict[str, Any],
         by_rse_name: bool,
         *,
+        can_access: Optional["Callable[[InternalScope, str], bool]"] = None,
         session: "Session"
 ) -> "Iterator[dict[str, Any]]":
 
@@ -1057,6 +1079,9 @@ def _list_replicas(
                 archive_scope = InternalScope(archive_scope, from_external=False)
 
             is_archive = bool(archive_scope and archive_name)
+            # a constituent is read through its archive, which is left out if it may not be read itself
+            if is_archive and can_access is not None and not can_access(archive_scope, archive_name):
+                continue
 
             # it is the first row in the scope/name group
             if not file:
@@ -1202,6 +1227,7 @@ def list_replicas(
         nrandom: Optional[int] = None,
         updated_after: Optional[datetime] = None,
         by_rse_name: bool = False,
+        can_access: Optional["Callable[[InternalScope, str], bool]"] = None,
         *, session: "Session",
 ) -> 'Iterator':
     """
@@ -1222,6 +1248,8 @@ def list_replicas(
     :param resolve_parents: When set to true, find all parent datasets which contain the replicas.
     :param updated_after: datetime (UTC time), only return replicas updated after this time
     :param by_rse_name: if True, rse information will be returned in dicts indexed by rse name; otherwise: in dicts indexed by rse id
+    :param can_access: Tells whether an archive may be read, to serve the files it contains (`resolve_archives`): the
+                       replicas of an archive for which it returns False are left out. All of them by default.
     :param session: The database session in use.
     """
     # For historical reasons:
@@ -1534,7 +1562,7 @@ def list_replicas(
             _pick_n_random(
                 nrandom,
                 _list_replicas(replica_tuples, pfns, schemes, [], client_location, domain,  # type: ignore (replica_tuples, pending SQLA2.1: https://github.com/rucio/rucio/discussions/6615)
-                               sign_urls, signature_lifetime, resolve_parents, filter_, by_rse_name, session=session)
+                               sign_urls, signature_lifetime, resolve_parents, filter_, by_rse_name, can_access=can_access, session=session)
             )
         )
         if len(random_replicas) == nrandom:
@@ -1563,7 +1591,7 @@ def list_replicas(
     yield from _pick_n_random(
         nrandom,  # type: ignore (nrandom is not None)
         _list_replicas(replica_tuples, pfns, schemes, [], client_location, domain,  # type: ignore (replica_tuples, pending SQLA2.1: https://github.com/rucio/rucio/discussions/6615)
-                       sign_urls, signature_lifetime, resolve_parents, filter_, by_rse_name, session=session)
+                       sign_urls, signature_lifetime, resolve_parents, filter_, by_rse_name, can_access=can_access, session=session)
     )
 
 
