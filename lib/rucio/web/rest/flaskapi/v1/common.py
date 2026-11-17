@@ -32,9 +32,10 @@ from werkzeug.wrappers import Request, Response
 
 from rucio.common import config
 from rucio.common.constants import DEFAULT_VO, HTTPMethod
-from rucio.common.exception import CannotAuthenticate, DatabaseException, IdentityError, RucioException, UnsupportedRequestedContentType
+from rucio.common.exception import AccessDenied, CannotAuthenticate, DatabaseException, IdentityError, RucioException, UnsupportedRequestedContentType
 from rucio.common.schema import get_schema_value
 from rucio.common.utils import generate_uuid, render_json
+from rucio.core import role as core_role
 from rucio.core.vo import map_vo
 from rucio.gateway.authentication import validate_auth_token
 from rucio.gateway.identity import get_default_account, list_accounts_for_identity, verify_identity
@@ -353,6 +354,23 @@ def generate_http_error_flask(
     except Exception:
         logging.exception(f'Cannot create generate_http_error_flask response with {data}')
         raise
+
+
+def refuse_when_rbac_enabled(endpoint: str) -> "Callable[[], Optional[flask.Response]]":
+    """
+    Build a `before_request` hook refusing every request to an endpoint (403) while RBAC is enabled, for every account,
+    root included: for the endpoints RBAC does not support. The flag is read for each request, since it may be changed
+    in the config table while the server runs.
+
+    :param endpoint: The URL prefix of the endpoint, e.g. 'redirect', as reported to the client.
+    :returns: The hook, returning the error response while RBAC is enabled, otherwise None to let the request through.
+    """
+    def _refuse() -> Optional[flask.Response]:
+        if core_role.is_rbac_enabled():
+            return generate_http_error_flask(403, AccessDenied('The /%s endpoints are not available when RBAC is enabled.' % endpoint))
+        return None
+
+    return _refuse
 
 
 def json_parameters(json_loads: "Callable[[str], Any]" = json.loads, optional: bool = False) -> dict:

@@ -14,6 +14,7 @@
 
 from typing import TYPE_CHECKING, Any, Optional
 
+import rucio.core.permission
 import rucio.gateway.permission
 from rucio.common.constants import DEFAULT_VO
 from rucio.common.exception import AccessDenied
@@ -28,10 +29,13 @@ if TYPE_CHECKING:
     from collections.abc import Generator
 
 
-def list_scopes(filter_: Optional[dict[str, Any]] = None, vo: str = DEFAULT_VO) -> list[Optional[str]]:
+def list_scopes(issuer: str, filter_: Optional[dict[str, Any]] = None, vo: str = DEFAULT_VO) -> list[Optional[str]]:
     """
-    Lists all scopes.
+    Lists all scopes the issuer can read.
 
+    The scopes the issuer cannot read are left out, so that their existence is not disclosed.
+
+    :param issuer: The issuer account.
     :param filter_: Dictionary of attributes by which the input data should be filtered
     :param vo: The VO to act on.
 
@@ -46,10 +50,12 @@ def list_scopes(filter_: Optional[dict[str, Any]] = None, vo: str = DEFAULT_VO) 
         filter_['scope'] = InternalScope(scope='*', vo=vo)
 
     with db_session(DatabaseOperationType.READ) as session:
-        return [scope.external for scope in core_scope.list_scopes(filter_=filter_, session=session)]
+        internal_issuer = InternalAccount(issuer, vo=vo)
+        can_access = rucio.core.permission.scope_filter(internal_issuer, 'list_scopes', session=session)
+        return [scope.external for scope in core_scope.list_scopes(filter_=filter_, session=session) if can_access(scope)]
 
 
-def list_scopes_with_account(filter_: Optional[dict[str, Any]] = None, vo: str = DEFAULT_VO) -> 'Generator[dict[str, Any]]':
+def list_scopes_with_account(account: str, filter_: Optional[dict[str, Any]] = None, vo: str = DEFAULT_VO) -> 'Generator[dict[str, Any]]':
     """
     Lists all scopes.
 
@@ -66,8 +72,9 @@ def list_scopes_with_account(filter_: Optional[dict[str, Any]] = None, vo: str =
         filter_['scope'] = InternalScope(scope='*', vo=vo)
 
     with db_session(DatabaseOperationType.READ) as session:
+        internal_account = InternalAccount(account, vo=vo)
         scopes = core_scope.list_scopes_with_account(filter_=filter_, session=session)
-        for scope in scopes:
+        for scope in rucio.core.permission.filter_scopes(scopes, internal_account, 'list_scopes_with_account', session=session):
             yield gateway_update_return_dict(scope, session=session)
 
 
@@ -103,12 +110,14 @@ def add_scope(
 
 def get_scopes(
     account: str,
+    issuer: str,
     vo: str = DEFAULT_VO,
 ) -> list[Optional[str]]:
     """
-    Gets a list of all scopes for an account.
+    Gets a list of all scopes for an account, restricted to the scopes the issuer can read.
 
     :param account: The account name.
+    :param issuer: The issuer account.
     :param vo: The VO to act on.
 
     :returns: A list containing the names of all scopes for this account.
@@ -117,7 +126,9 @@ def get_scopes(
     internal_account = InternalAccount(account, vo=vo)
 
     with db_session(DatabaseOperationType.READ) as session:
-        return [scope.external for scope in core_scope.get_scopes(internal_account, session=session)]
+        internal_issuer = InternalAccount(issuer, vo=vo)
+        can_access = rucio.core.permission.scope_filter(internal_issuer, 'get_scopes', session=session)
+        return [scope.external for scope in core_scope.get_scopes(internal_account, session=session) if can_access(scope)]
 
 
 def update_scope(
