@@ -434,6 +434,16 @@ def test_did_list_scope_not_listed(rucio_client, root_account, file_config_mock,
 
 
 @with_each_cli_renderer
+def test_did_remove_failure(rucio_client, root_account, file_config_mock):
+    """CLI (DID): Removing a DID fails with the error of the server, here as the DID does not exist"""
+    scope = scope_name_generator()
+    rucio_client.add_scope(account=root_account.external, scope=scope)
+
+    exitcode, _, _ = execute_cli(f"rucio did remove {scope}:{generate_uuid()}")
+    assert exitcode != 0
+
+
+@with_each_cli_renderer
 def test_did_content(root_account, rucio_client, file_config_mock):
     scope = scope_name_generator()
     rucio_client.add_scope(account=root_account.external, scope=scope)
