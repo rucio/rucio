@@ -18,8 +18,9 @@ from datetime import datetime, timedelta, timezone
 import pytest
 from sqlalchemy import delete
 
-from rucio.common.constants import ADMIN_ROLE
+from rucio.common.constants import ADMIN_ROLE, RBAC_WARNING_HEADER
 from rucio.common.exception import (
+    AccessDenied,
     AccountNotFound,
     Duplicate,
     InputValidationError,
@@ -34,9 +35,12 @@ from rucio.common.types import InternalAccount
 from rucio.common.utils import generate_uuid
 from rucio.core import permission
 from rucio.core import role as core_role
+from rucio.core.identity import add_account_identity, del_account_identity, del_identity
 from rucio.core.permission import generic
 from rucio.db.sqla import models
-from rucio.db.sqla.constants import DidOperationType, RolePermissionType
+from rucio.db.sqla.constants import DidOperationType, IdentityType, RolePermissionType
+from rucio.gateway import role as gw_role
+from rucio.tests.common import auth, headers, loginhdr, vohdr
 
 pytestmark = pytest.mark.noparallel(reason='alters the roles shared by the whole instance')
 
@@ -424,6 +428,12 @@ def test_has_account_active_role(reserved_role, db_session, root_account, activa
         core_role.delete_account_role(root_account, reserved_role, force=True, session=db_session)
 
 
+def test_add_reserved_role_rest(rest_client, auth_token):
+    """ROLE (REST): Adding a reserved role is refused with 403."""
+    response = rest_client.post('/roles/admin', headers=headers(auth(auth_token)), json={})
+    assert response.status_code == 403
+
+
 @pytest.fixture
 def policy_role(db_session):
     """Add a new role for the test, and remove it again afterwards together with its account assignments."""
@@ -443,6 +453,226 @@ def test_unfiltered_listing_yields_every_item(db_session, root_account, rbac, ex
     items = [{'scope': None}]
     assert list(permission.filter_scopes(items, root_account, 'list_scopes', session=db_session)) == expected
     assert permission.scope_filter(root_account, 'list_scopes', session=db_session)(None) is bool(expected)
+
+
+@pytest.fixture
+def new_role(db_session):
+    """The name of a role the test adds through the REST API: it is removed afterwards, with its permissions and assignments."""
+    role = 'rest-%s' % generate_uuid()
+    yield role
+    db_session.rollback()
+    try:
+        core_role.delete_role(role, force=True, session=db_session)
+    except RoleNotFound:
+        pass
+    db_session.commit()
+
+
+@pytest.fixture
+def user_token(rest_client, random_account, long_vo, db_session):
+    """A token of a new account, which holds no role and is no admin."""
+    identity, password = 'rest-%s' % generate_uuid(), 'secret'
+    add_account_identity(identity, IdentityType.USERPASS, random_account, 'rest@email.com', password=password, session=db_session)
+    db_session.commit()
+    response = rest_client.get('/auth/userpass', headers=headers(loginhdr(random_account.external, identity, password), vohdr(long_vo)))
+    assert response.status_code == 200
+    yield response.headers['X-Rucio-Auth-Token']
+    db_session.rollback()
+    del_account_identity(identity, IdentityType.USERPASS, random_account, session=db_session)
+    del_identity(identity, IdentityType.USERPASS, session=db_session)
+    db_session.commit()
+
+
+def _role_names(rest_client, token):
+    response = rest_client.get('/roles/', headers=headers(auth(token)))
+    assert response.status_code == 200
+    return {role['role'] for role in response.get_json()}
+
+
+def test_roles_rest(rest_client, auth_token, new_role):
+    """ROLE (REST): Roles are added, listed, updated and deleted through /roles/<role>."""
+    response = rest_client.post(f'/roles/{new_role}', headers=headers(auth(auth_token)), json={'description': 'REST role', 'locked': False})
+    assert response.status_code == 201
+    assert new_role in _role_names(rest_client, auth_token)
+
+    response = rest_client.put(f'/roles/{new_role}', headers=headers(auth(auth_token)), json={'description': 'changed', 'assignable': False})
+    assert response.status_code == 200
+    role = next(role for role in rest_client.get('/roles/', headers=headers(auth(auth_token))).get_json() if role['role'] == new_role)
+    assert (role['description'], role['assignable'], role['locked']) == ('changed', False, False)
+
+    response = rest_client.delete(f'/roles/{new_role}', headers=headers(auth(auth_token)), json={})
+    assert response.status_code == 200
+    assert new_role not in _role_names(rest_client, auth_token)
+
+
+def test_role_errors_rest(rest_client, auth_token, new_role, random_account):
+    """ROLE (REST): Adding, updating and deleting a role report invalid input (400), a locked role (403), an unknown role (404) and conflicts (409)."""
+    def call(method, path, body):
+        return getattr(rest_client, method)(path, headers=headers(auth(auth_token)), json=body).status_code
+
+    assert call('post', f'/roles/{new_role}', {'description': 42}) == 400
+    # a role is locked unless told otherwise
+    assert call('post', f'/roles/{new_role}', {}) == 201
+    assert call('post', f'/roles/{new_role}', {}) == 409
+    assert call('put', f'/roles/{new_role}', {'description': 'changed'}) == 403
+    assert call('delete', f'/roles/{new_role}', {}) == 403
+    assert call('put', f'/roles/{new_role}', {'description': 'changed', 'force': True}) == 200
+
+    assert call('put', '/roles/unknown-%s' % generate_uuid(), {'description': 'changed'}) == 404
+    assert call('delete', '/roles/unknown-%s' % generate_uuid(), {}) == 404
+
+    assert call('put', f'/roles/{new_role}', {'locked': False}) == 200
+    assert call('post', f'/roles/{new_role}/accounts/{random_account.external}', {}) == 201
+    assert call('delete', f'/roles/{new_role}', {}) == 409
+    assert call('delete', f'/roles/{new_role}', {'force': True}) == 200
+
+
+@pytest.mark.parametrize('rbac', [True, False], indirect=True)
+def test_rbac_status_rest(rest_client, auth_token, rbac):
+    """ROLE (REST): /roles/status tells whether RBAC is enabled, and while it is not, every role endpoint warns that roles grant nothing."""
+    for path in ('/roles/status', '/roles/'):
+        response = rest_client.get(path, headers=headers(auth(auth_token)))
+        assert response.status_code == 200
+        assert (RBAC_WARNING_HEADER in response.headers) is not rbac
+    assert rest_client.get('/roles/status', headers=headers(auth(auth_token))).get_json() == {'enabled': rbac}
+
+
+def test_role_permissions_rest(rest_client, auth_token, policy_role, db_session):
+    """ROLE (REST): Permissions are granted, listed and revoked through /roles/<role>/permissions, with 400, 404 and 409 errors."""
+    db_session.commit()
+    path = f'/roles/{policy_role}/permissions'
+
+    response = rest_client.post(f'{path}/did', headers=headers(auth(auth_token)), json={'did_pattern': 'mock:rest*', 'operations': ['write']})
+    assert response.status_code == 201
+    response = rest_client.get(path, headers=headers(auth(auth_token)))
+    assert response.status_code == 200
+    assert response.get_json() == [{'type': 'did', 'did_pattern': 'mock:rest*', 'operations': ['read', 'write']}]
+
+    response = rest_client.delete(f'{path}/did', headers=headers(auth(auth_token)), json={'did_pattern': 'mock:rest*'})
+    assert response.status_code == 200
+    assert response.get_json()['removed'] == 1
+    assert rest_client.get(path, headers=headers(auth(auth_token))).get_json() == []
+
+    def status(method, permission_path, body):
+        return getattr(rest_client, method)(permission_path, headers=headers(auth(auth_token)), json=body).status_code
+
+    assert status('delete', f'{path}/did', {'did_pattern': 'mock:rest*'}) == 404
+    assert status('post', f'{path}/did', {'did_pattern': 'mock:re*st', 'operations': ['read']}) == 400
+    assert status('post', f'{path}/unknown', {'did_pattern': 'mock:rest*', 'operations': ['read']}) == 400
+    assert status('post', '/roles/unknown-%s/permissions/did' % generate_uuid(), {'did_pattern': 'mock:rest*', 'operations': ['read']}) == 404
+    assert rest_client.get('/roles/unknown-%s/permissions' % generate_uuid(), headers=headers(auth(auth_token))).status_code == 404
+
+
+def test_role_accounts_rest(rest_client, auth_token, policy_role, random_account, db_session):
+    """ROLE (REST): Roles are assigned to accounts, listed, given new dates and removed through /roles/<role>/accounts/<account>."""
+    db_session.commit()
+    account = random_account.external
+    path = f'/roles/{policy_role}/accounts'
+
+    def status(method, account_path, body):
+        return getattr(rest_client, method)(account_path, headers=headers(auth(auth_token)), json=body).status_code
+
+    assert status('post', f'{path}/{account}', {'expires_at': 'not a date'}) == 400
+    assert status('post', f'{path}/unknown{generate_uuid()[:8]}', {}) == 404
+    assert status('post', f'{path}/{account}', {}) == 201
+    assert status('post', f'{path}/{account}', {}) == 409
+
+    response = rest_client.get(path, headers=headers(auth(auth_token)))
+    assert response.status_code == 200
+    assignment, = response.get_json()
+    assert assignment['account'] == account and assignment['expires_at'] is None
+
+    assert status('put', f'{path}/{account}', {}) == 400
+    assert status('put', f'{path}/{account}', {'expires_at': '2099-01-01T00:00:00'}) == 200
+    assignment, = rest_client.get(path, headers=headers(auth(auth_token))).get_json()
+    assert assignment['expires_at'] is not None
+
+    assert status('delete', f'{path}/{account}', {}) == 200
+    assert status('delete', f'{path}/{account}', {}) == 404
+    assert status('put', f'{path}/{account}', {'expires_at': None}) == 404
+    assert rest_client.get('/roles/unknown-%s/accounts' % generate_uuid(), headers=headers(auth(auth_token))).status_code == 404
+
+    # a role which is not assignable is only assigned or removed with force
+    assert status('put', f'/roles/{policy_role}', {'assignable': False}) == 200
+    assert status('post', f'{path}/{account}', {}) == 403
+    assert status('post', f'{path}/{account}', {'force': True}) == 201
+    assert status('delete', f'{path}/{account}', {}) == 403
+
+
+@pytest.mark.usefixtures('generic_permission_policy')
+def test_account_roles_rest(rest_client, auth_token, user_token, policy_role, random_account, random_account_factory, db_session):
+    """ROLE (REST): /roles/accounts/<account> lists the roles of an account, '@me' standing for the issuer, which may not list those of another account."""
+    core_role.add_account_role(random_account, policy_role, session=db_session)
+    core_role.add_role_permission(policy_role, RolePermissionType.DID, {'did_pattern': 'mock:rest*', 'operations': ['read']}, session=db_session)
+    db_session.commit()
+
+    response = rest_client.get('/roles/accounts/@me', headers=headers(auth(user_token)))
+    assert response.status_code == 200
+    listed = response.get_json()
+    assert listed['account'] == random_account.external
+    assert [role['role'] for role in listed['roles']] == [policy_role]
+    assert 'permissions' not in listed
+
+    response = rest_client.get('/roles/accounts/@me?detail=true', headers=headers(auth(user_token)))
+    assert response.get_json()['permissions'] == [{'role': policy_role, 'type': 'did', 'did_pattern': 'mock:rest*', 'operations': ['read']}]
+
+    response = rest_client.get(f'/roles/accounts/{random_account.external}', headers=headers(auth(auth_token)))
+    assert response.status_code == 200
+    assert response.get_json()['account'] == random_account.external
+
+    other = random_account_factory()
+    assert rest_client.get(f'/roles/accounts/{other.external}', headers=headers(auth(user_token))).status_code == 403
+
+
+@pytest.mark.usefixtures('generic_permission_policy')
+def test_role_management_refused_rest(rest_client, user_token, policy_role, random_account, db_session):
+    """ROLE (REST): An account which is neither root nor an admin may not manage the roles (403)."""
+    db_session.commit()
+    account = random_account.external
+    calls = [
+        ('get', '/roles/', None),
+        ('post', '/roles/rest-%s' % generate_uuid(), {}),
+        ('put', f'/roles/{policy_role}', {'description': 'changed'}),
+        ('delete', f'/roles/{policy_role}', {}),
+        ('get', f'/roles/{policy_role}/permissions', None),
+        ('post', f'/roles/{policy_role}/permissions/did', {'did_pattern': 'mock:rest*', 'operations': ['read']}),
+        ('delete', f'/roles/{policy_role}/permissions/did', {'did_pattern': 'mock:rest*'}),
+        ('get', f'/roles/{policy_role}/accounts', None),
+        ('post', f'/roles/{policy_role}/accounts/{account}', {}),
+        ('put', f'/roles/{policy_role}/accounts/{account}', {'expires_at': None}),
+        ('delete', f'/roles/{policy_role}/accounts/{account}', {}),
+        ('delete', '/roles/accounts/expired', {'dry_run': True}),
+    ]
+    for method, path, body in calls:
+        response = getattr(rest_client, method)(path, headers=headers(auth(user_token)), json=body)
+        assert response.status_code == 403, (method, path)
+
+
+@pytest.mark.usefixtures('generic_permission_policy')
+@pytest.mark.parametrize('call', [
+    lambda account, role, vo: gw_role.list_roles(issuer=account, vo=vo),
+    lambda account, role, vo: gw_role.add_role('gateway-%s' % generate_uuid(), issuer=account, vo=vo),
+    lambda account, role, vo: gw_role.update_role(role, issuer=account, description='changed', vo=vo),
+    lambda account, role, vo: gw_role.delete_role(role, issuer=account, vo=vo),
+    lambda account, role, vo: gw_role.list_role_accounts(role, issuer=account, vo=vo),
+    lambda account, role, vo: gw_role.add_account_role(account, role, issuer=account, vo=vo),
+    lambda account, role, vo: gw_role.delete_account_role(account, role, issuer=account, vo=vo),
+    lambda account, role, vo: gw_role.set_account_role_activates_at(account, role, None, issuer=account, vo=vo),
+    lambda account, role, vo: gw_role.set_account_role_expires_at(account, role, None, issuer=account, vo=vo),
+    lambda account, role, vo: gw_role.set_account_role_dates(account, role, issuer=account, expires_at=None, vo=vo),
+    lambda account, role, vo: gw_role.clean_expired_account_roles(issuer=account, dry_run=True, vo=vo),
+    lambda account, role, vo: gw_role.list_role_permissions(role, issuer=account, vo=vo),
+    lambda account, role, vo: gw_role.add_role_permission(role, RolePermissionType.DID, {'did_pattern': 'mock:gw*', 'operations': ['read']}, issuer=account, vo=vo),
+    lambda account, role, vo: gw_role.delete_role_permission(role, RolePermissionType.DID, {'did_pattern': 'mock:gw*'}, issuer=account, vo=vo),
+], ids=['list_roles', 'add_role', 'update_role', 'delete_role', 'list_role_accounts', 'add_account_role', 'delete_account_role',
+        'set_account_role_activates_at', 'set_account_role_expires_at', 'set_account_role_dates', 'clean_expired_account_roles',
+        'list_role_permissions', 'add_role_permission', 'delete_role_permission'])
+@pytest.mark.parametrize('rbac', [True, False], indirect=True)
+def test_role_management_refused_gateway(policy_role, random_account, db_session, vo, rbac, call):
+    """ROLE (GATEWAY): Each role management function refuses an account which is neither root nor an admin, with RBAC enabled or not."""
+    db_session.commit()
+    with pytest.raises(AccessDenied):
+        call(random_account.external, policy_role, vo)
 
 
 def _assign_expired(account, role, session):
@@ -482,3 +712,11 @@ def test_clean_expired_account_roles(policy_role, reserved_role, random_account_
         db_session.execute(delete(models.AccountRoleAssociation).where(models.AccountRoleAssociation.role.in_([valid_role, reserved_role])))
         db_session.execute(delete(models.Roles).where(models.Roles.role == valid_role))
         db_session.commit()
+
+
+def test_clean_expired_account_roles_route():
+    """ROLE (REST): DELETE /roles/accounts/expired cleans, while a GET there still reaches an account named 'expired'."""
+    from rucio.web.rest.flaskapi.v1.roles import make_doc
+    adapter = make_doc().url_map.bind('localhost')
+    assert adapter.match('/roles/accounts/expired', method='DELETE')[0] == 'roles.expired_account_roles'
+    assert adapter.match('/roles/accounts/expired', method='GET') == ('roles.account_roles', {'account': 'expired'})
