@@ -945,6 +945,14 @@ def test_rule(rucio_client, mock_scope, file_config_mock):
     assert "ERROR" not in err
     assert len(out.split("\n")) == 3  # Creates two rules with independent IDs and one extra line at the end
 
+    # Add a rule with a split-container option
+    name3 = generate_uuid()
+    rucio_client.add_replica(rse=mock_rse, scope=scope, name=name3, bytes_=4, adler32="deadbeef")
+    cmd = f"rucio rule add {scope}:{name3} --copies 1 --rses {rule_rse} --split-container"
+    exitcode, out, err = execute_cli(cmd)
+    assert exitcode == 0
+    assert "ERROR" not in err
+
 
 @with_each_cli_renderer
 def test_scope(rucio_client, scope_factory, random_account_factory, jdoe_account, vo, file_config_mock):
