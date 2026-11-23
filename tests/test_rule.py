@@ -1519,6 +1519,20 @@ class TestClient:
         rule = self.rule_client.get_replication_rule(rule_id)
         assert rule['state'] == RuleState.INJECT.name
 
+    def test_create_split_container(self, rse_factory, did_factory, root_account):
+        " REPLICA (CLIENT): Create a split-container rule"
+        rse, _ = rse_factory.make_posix_rse()
+        n_rules = 3
+        container = did_factory.make_container()
+        datasets = [did_factory.make_dataset() for _ in range(n_rules)]
+        container_rep = [{'scope': container['scope'].external, 'name': container['name']}]
+        attach_dids(dids=datasets, account=root_account, **container)
+        rule_id = self.rule_client.add_replication_rule(
+            dids=container_rep, account=root_account.external, copies=1, rse_expression=rse, activity='Staging', split_container=True,
+        )
+        rule = self.rule_client.get_replication_rule(rule_id[0])
+        assert rule['split_container']
+
 
 def test_purge_replicas(rucio_client, rse_factory, did_factory, root_account):
     activity = "Staging"
