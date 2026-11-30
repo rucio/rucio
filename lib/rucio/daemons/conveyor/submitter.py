@@ -34,13 +34,16 @@ from rucio.daemons.common import ProducerConsumerDaemon, db_workqueue
 from rucio.daemons.conveyor.common import get_conveyor_rses, pick_and_prepare_submission_path, submit_transfer
 from rucio.db.sqla.constants import RequestState, RequestType
 from rucio.transfertool.fts3 import FTS3Transfertool
+from rucio.transfertool.fts3_sense import SenseFTS3Transfertool, rule_requires_sense
 from rucio.transfertool.globus import GlobusTransferTool
+from rucio.transfertool.transfertool import TransferToolBuilder
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
     from types import FrameType
 
     from rucio.common.types import LoggerFunction, RSESettingsDict
+    from rucio.core.request import DirectTransfer
     from rucio.daemons.common import HeartbeatHandler
 
 METRICS = MetricManager(module=__name__)
@@ -145,6 +148,8 @@ def _handle_requests(
         logger=logger,
     )
 
+    transfers = _assign_sense_transfertool(transfers)
+
     for builder, transfer_paths in transfers.items():
         # Globus Transfertool is not yet production-ready, but we need to partially activate it
         # in all submitters if we want to enable native multi-hopping between transfertools.
@@ -170,6 +175,29 @@ def _handle_requests(
             logger(logging.DEBUG, 'submitjob: transfers=%s, job_params=%s' % ([str(t) for t in job['transfers']], job['job_params']))
             submit_transfer(transfertool_obj=transfertool_obj, transfers=job['transfers'], job_params=job['job_params'],
                             timeout=timeout, logger=logger)  # type: ignore (unclear whether timeout is supposed to be float or int)
+
+
+def _assign_sense_transfertool(
+        transfers: "Mapping[TransferToolBuilder, list[list[DirectTransfer]]]",
+) -> "dict[TransferToolBuilder, list[list[DirectTransfer]]]":
+    """
+    Hand the FTS3 transfer paths of rules which require SENSE to SenseFTS3Transfertool,
+    built with the same FTS host and options. Every other transfer is left untouched.
+    """
+    result = {}
+    for builder, transfer_paths in transfers.items():
+        if builder.transfertool_class is not FTS3Transfertool:
+            result.setdefault(builder, []).extend(transfer_paths)
+            continue
+
+        sense_builder = TransferToolBuilder(SenseFTS3Transfertool, **dict(builder.fixed_kwargs))
+        for transfer_path in transfer_paths:
+            # The last hop carries the request of the rule; intermediate multihop hops have a dummy rule_id
+            if rule_requires_sense(transfer_path[-1].rws):
+                result.setdefault(sense_builder, []).append(transfer_path)
+            else:
+                result.setdefault(builder, []).append(transfer_path)
+    return result
 
 
 def _get_max_time_in_queue_conf() -> dict[str, int]:
@@ -260,16 +288,18 @@ def submitter(
     else:
         rse_ids = None
 
+    fts3_kwargs = {
+        'group_policy': group_policy,
+        'group_bulk': group_bulk,
+        'source_strategy': source_strategy,
+        'max_time_in_queue': max_time_in_queue,
+        'bring_online': bring_online,
+        'default_lifetime': default_lifetime,
+        'archive_timeout_override': archive_timeout_override,
+    }
     transfertool_kwargs = {
-        FTS3Transfertool: {
-            'group_policy': group_policy,
-            'group_bulk': group_bulk,
-            'source_strategy': source_strategy,
-            'max_time_in_queue': max_time_in_queue,
-            'bring_online': bring_online,
-            'default_lifetime': default_lifetime,
-            'archive_timeout_override': archive_timeout_override,
-        },
+        FTS3Transfertool: fts3_kwargs,
+        SenseFTS3Transfertool: fts3_kwargs,
         GlobusTransferTool: {
             'group_policy': transfertype,
             'group_bulk': group_bulk,
