@@ -12,9 +12,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import pytest
+
 from rucio.common.config import config_get
-from rucio.common.types import InternalScope
+from rucio.common.types import InternalAccount, InternalScope
 from rucio.core.account import add_account_attribute
+from rucio.core.permission import generic, generic_multi_vo
 from rucio.core.scope import add_scope
 from rucio.db.sqla.constants import DatabaseOperationType
 from rucio.db.sqla.session import db_session
@@ -79,3 +82,27 @@ class TestPermissionCoreGateway:
         kwargs = {'options': {'boost_rule': True}}
         assert has_permission(issuer='root', action='update_rule', kwargs=kwargs, vo=vo)
         assert not has_permission(issuer='jdoe', action='update_rule', kwargs=kwargs, vo=vo)
+
+    @pytest.mark.parametrize('permission_module', [generic, generic_multi_vo])
+    def test_permission_set_status_generic(self, vo, permission_module, random_account_factory, scope_factory):
+        """ PERMISSION(CORE): Check the generic set_status rules: only root and admin accounts can re-open a DID """
+        owner = random_account_factory()
+        other = random_account_factory()
+        admin = random_account_factory()
+        root = InternalAccount('root', vo=vo)
+        _, [scope] = scope_factory(vos=[vo], account_name=owner.external)
+
+        with db_session(DatabaseOperationType.WRITE) as session:
+            add_account_attribute(admin, 'admin', True, session=session)
+
+            def allowed(issuer, open_):
+                return permission_module.perm_set_status(issuer=issuer, kwargs={'scope': scope, 'name': 'any', 'open': open_}, session=session)
+
+            assert allowed(owner, False)
+            assert not allowed(owner, True)
+            assert not allowed(other, False)
+            assert not allowed(other, True)
+            assert allowed(admin, False)
+            assert allowed(admin, True)
+            assert allowed(root, False)
+            assert allowed(root, True)

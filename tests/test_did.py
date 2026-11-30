@@ -13,6 +13,7 @@
 # limitations under the License.
 
 from datetime import datetime, timedelta
+from unittest import mock
 
 import pytest
 
@@ -40,6 +41,7 @@ from rucio.core.did import (
     set_status,
     touch_dids,
 )
+from rucio.core.permission import PermissionResult
 from rucio.core.replica import add_replica, get_replica
 from rucio.db.sqla.constants import DIDType
 from rucio.db.sqla.util import json_implemented
@@ -378,24 +380,15 @@ class TestDIDGateway:
         with pytest.raises(DataIdentifierNotFound):
             did.set_new_dids([{'scope': 'dummyscope', 'name': 'dummyname', 'did_type': DIDType.DATASET}], None, vo=vo)
 
-    def test_set_status_open_requires_privileged_account(self, vo, random_account, scope_factory, did_factory):
-        """ DATA IDENTIFIERS (Gateway): Only privileged accounts can re-open a data identifier """
-        _, [tmp_scope] = scope_factory(vos=[vo], account_name=random_account.external)
-        dataset = did_factory.make_dataset(scope=tmp_scope)
-        did_kwargs = {'scope': tmp_scope.external, 'name': dataset['name'], 'vo': vo}
-
-        # The scope owner can close the dataset
-        did.set_status(issuer=random_account.external, open=False, **did_kwargs)
-        assert not get_did(**dataset)['open']
-
-        # ... but cannot re-open it
-        with pytest.raises(AccessDenied):
-            did.set_status(issuer=random_account.external, open=True, **did_kwargs)
-        assert not get_did(**dataset)['open']
-
-        # A privileged account can re-open it
-        did.set_status(issuer='root', open=True, **did_kwargs)
-        assert get_did(**dataset)['open']
+    @pytest.mark.parametrize('open_', [True, False])
+    def test_set_status_passes_open_to_permission_check(self, vo, open_):
+        """ DATA IDENTIFIERS (Gateway): set_status passes the requested open status to the permission check """
+        with mock.patch('rucio.gateway.permission.has_permission', return_value=PermissionResult(False)) as has_permission:
+            with pytest.raises(AccessDenied):
+                did.set_status(scope='mock', name='mock', issuer='root', vo=vo, open=open_)
+        has_permission.assert_called_once()
+        assert has_permission.call_args.kwargs['action'] == 'set_status'
+        assert has_permission.call_args.kwargs['kwargs']['open'] is open_
 
 
 class TestDIDClients:
