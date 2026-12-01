@@ -2851,7 +2851,8 @@ def touch_replica(
         ).values({
             models.RSEFileAssociation.accessed_at: accessed_at,
             models.RSEFileAssociation.tombstone: case(
-                (models.RSEFileAssociation.tombstone.not_in([OBSOLETE, none_value]),
+                (and_(models.RSEFileAssociation.tombstone != none_value,
+                      models.RSEFileAssociation.tombstone != OBSOLETE),
                  accessed_at),
                 else_=models.RSEFileAssociation.tombstone)
         }).execution_options(
