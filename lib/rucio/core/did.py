@@ -2483,7 +2483,6 @@ def touch_dids(
     """
 
     now = datetime.utcnow()
-    none_value = None
     try:
         for did in dids:
             stmt = update(
@@ -2494,7 +2493,7 @@ def touch_dids(
                      models.DataIdentifier.did_type == did['type'])
             ).values({
                 models.DataIdentifier.accessed_at: did.get('accessed_at') or now,
-                models.DataIdentifier.access_cnt: case((models.DataIdentifier.access_cnt == none_value, 1),
+                models.DataIdentifier.access_cnt: case((models.DataIdentifier.access_cnt == null(), 1),
                                                        else_=(models.DataIdentifier.access_cnt + 1))  # type: ignore
             }).execution_options(
                 synchronize_session=False
