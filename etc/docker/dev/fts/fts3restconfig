@@ -19,6 +19,9 @@ Alias=rucio/fts
 MonitoringMessaging=false
 
 OAuth2 = True
+#Allows jobs submitted with unmanaged_tokens, i.e. transfer tokens that FTS does not refresh itself.
+#Needed by the conveyor->fts_unmanaged_tokens setting.
+AllowNonManagedTokens = True
 
 [sqlalchemy]
 pool_timeout=10
