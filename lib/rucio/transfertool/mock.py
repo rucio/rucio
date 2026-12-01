@@ -15,7 +15,7 @@
 import itertools
 import logging
 import uuid
-from typing import TYPE_CHECKING, Any, Optional
+from typing import TYPE_CHECKING, Any, Optional, Union
 
 from rucio.db.sqla.constants import RequestState
 from rucio.transfertool.transfertool import TransferStatusReport, Transfertool, TransferToolBuilder
@@ -72,7 +72,7 @@ class MockTransfertool(Transfertool):
     def group_into_submit_jobs(self, transfers: "Iterable[list[DirectTransfer]]") -> list[dict[str, Any]]:
         return [{'transfers': list(itertools.chain.from_iterable(transfers)), 'job_params': {}}]
 
-    def submit(self, transfers: "Iterable[DirectTransfer]", job_params: dict[str, str], timeout: Optional[int] = None) -> str:
+    def submit(self, transfers: "Iterable[DirectTransfer]", job_params: dict[str, Union[str, bool]], timeout: Optional[int] = None) -> str:
         return str(uuid.uuid1())
 
     def bulk_query(self, requests_by_eid: "Mapping[str, Mapping[str, Any]]", timeout: Optional[int] = None) -> dict[str, dict[str, MockTransferStatusReport]]:
