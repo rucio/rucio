@@ -2823,7 +2823,7 @@ def touch_replica(
     :returns: True, if successful, False otherwise.
     """
     try:
-        accessed_at, none_value = replica.get('accessed_at') or datetime.utcnow(), None
+        accessed_at = replica.get('accessed_at') or datetime.utcnow()
 
         stmt = select(
             models.RSEFileAssociation
@@ -2851,7 +2851,7 @@ def touch_replica(
         ).values({
             models.RSEFileAssociation.accessed_at: accessed_at,
             models.RSEFileAssociation.tombstone: case(
-                (and_(models.RSEFileAssociation.tombstone != none_value,
+                (and_(models.RSEFileAssociation.tombstone != null(),
                       models.RSEFileAssociation.tombstone != OBSOLETE),
                  accessed_at),
                 else_=models.RSEFileAssociation.tombstone)
@@ -2886,7 +2886,7 @@ def touch_replica(
         ).values({
             models.DataIdentifier.accessed_at: accessed_at,
             models.DataIdentifier.access_cnt: case(
-                (models.DataIdentifier.access_cnt == none_value, 1),
+                (models.DataIdentifier.access_cnt == null(), 1),
                 else_=(models.DataIdentifier.access_cnt + 1)
             )  # type: ignore
         }).execution_options(
