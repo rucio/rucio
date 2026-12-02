@@ -1061,6 +1061,8 @@ class FTS3Transfertool(Transfertool):
         :param timeout:      Timeout in seconds.
         :returns:            FTS transfer identifier.
         """
+        job_params = job_params.copy()
+
         files = []
         for transfer in transfers:
             files.append(self._file_from_transfer(transfer, job_params))
@@ -1073,7 +1075,6 @@ class FTS3Transfertool(Transfertool):
         transfer_id = None
         expected_transfer_id = None
         if self.deterministic_id:
-            job_params = job_params.copy()
             job_params["id_generator"] = "deterministic"
             job_params["sid"] = files[0]['metadata']['request_id']
             expected_transfer_id = self.__get_deterministic_id(job_params["sid"])
