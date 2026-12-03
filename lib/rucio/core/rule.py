@@ -83,7 +83,7 @@ from rucio.db.sqla.constants import OBSOLETE, BadFilesStatus, DIDAvailability, D
 from rucio.db.sqla.session import read_session, stream_session, transactional_session
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterator, Sequence
+    from collections.abc import Callable, Iterable, Iterator, Sequence
 
     from sqlalchemy.orm import Session
 
@@ -1639,6 +1639,32 @@ def get_rule(
         raise RuleNotFound('No rule with the id %s found' % (rule_id)) from exc
     except StatementError as exc:
         raise RucioException('Badly formatted rule id (%s)' % (rule_id)) from exc
+
+
+@read_session
+def get_source_replica_expressions(
+    rule_ids: "Iterable[str]",
+    *,
+    session: "Session"
+) -> dict[str, Optional[str]]:
+    """
+    Get the source_replica_expression of several replication rules.
+
+    :param rule_ids: The rule_ids to select.
+    :param session:  The database session in use.
+    :returns:        Dictionary of rule_id to source_replica_expression. Rules which cannot be found are left out.
+    """
+    source_replica_expressions = {}
+    for chunk in chunks(list(rule_ids), 1000):
+        stmt = select(
+            models.ReplicationRule.id,
+            models.ReplicationRule.source_replica_expression
+        ).where(
+            models.ReplicationRule.id.in_(chunk)
+        )
+        for rule_id, source_replica_expression in session.execute(stmt):
+            source_replica_expressions[rule_id] = source_replica_expression
+    return source_replica_expressions
 
 
 @transactional_session
