@@ -38,6 +38,7 @@ from rucio.common.types import InternalAccount, LoggerFunction, RequestDict
 from rucio.common.utils import chunks
 from rucio.core import replica as replica_core
 from rucio.core import request as request_core
+from rucio.core import rule as rule_core
 from rucio.core.monitor import MetricManager
 from rucio.core.rse import list_rses
 from rucio.core.topology import ExpiringObjectCache, Topology
@@ -260,6 +261,8 @@ def _finish_requests(
     undeterministic_rses = __get_undeterministic_rses(logger=logger)
     protocol_factory = ProtocolFactory()
     replicas: dict[RequestType, dict[str, list[dict[str, Any]]]] = defaultdict(lambda: defaultdict(list))
+    rule_ids = {req['rule_id'] for req in reqs if req['state'] in failed_states and req['rule_id']}
+    source_replica_expressions = rule_core.get_source_replica_expressions(rule_ids) if rule_ids else {}
     for req in reqs:
         try:
             req_state = req['state']
@@ -297,7 +300,9 @@ def _finish_requests(
                 if req_state == RequestState.FAILED:
                     __check_suspicious_files(req, suspicious_patterns, logger=logger)
                 try:
-                    if request_core.should_retry_request(req, retry_protocol_mismatches):
+                    # The rule's source_replica_expression changed since the request was queued, don't requeue with the old one, leave the lock stuck for the Repairer.
+                    source_replica_expression_changed = rule_id in source_replica_expressions and req['attributes'].get('source_replica_expression') != source_replica_expressions[rule_id]
+                    if not source_replica_expression_changed and request_core.should_retry_request(req, retry_protocol_mismatches):
                         is_transfer_failure = req_state == RequestState.FAILED
                         new_req = request_core.requeue_and_archive(req, source_ranking_update=is_transfer_failure, retry_protocol_mismatches=retry_protocol_mismatches, logger=logger)
                         # should_retry_request and requeue_and_archive are not in one session,
@@ -310,7 +315,10 @@ def _finish_requests(
                                                                                                 new_req['retry_count']))
                     else:
                         # No new_req is return if should_retry_request returns False
-                        logger(logging.WARNING, 'EXCEEDED SUBMITTING DID %s:%s REQUEST %s in state %s', req['scope'], req['name'], req['request_id'], req_state)
+                        if source_replica_expression_changed:
+                            logger(logging.WARNING, 'NOT REQUEUING DID %s:%s REQUEST %s in state %s: source_replica_expression of rule %s changed', req['scope'], req['name'], req['request_id'], req_state, rule_id)
+                        else:
+                            logger(logging.WARNING, 'EXCEEDED SUBMITTING DID %s:%s REQUEST %s in state %s', req['scope'], req['name'], req['request_id'], req_state)
                         replica['state'] = ReplicaState.UNAVAILABLE
                         replica['error_message'] = req['err_msg'] if req['err_msg'] else request_core.get_transfer_error(req_state)
                         replicas[request_type][rule_id].append(replica)
