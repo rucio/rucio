@@ -2511,7 +2511,7 @@ def __cleanup_after_replica_deletion(
         session.execute(stmt)
 
 
-@transactional_session
+@read_session
 def get_replica(
     rse_id: str,
     scope: InternalScope,
