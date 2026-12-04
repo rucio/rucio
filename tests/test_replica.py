@@ -303,9 +303,7 @@ class TestReplicaCore:
         add_replicas(rse_id=rse_id, files=files1, account=root_account, ignore_availability=True)
         add_replicas(rse_id=rse_id, files=files2, account=root_account, ignore_availability=True)
 
-        now = datetime.utcnow()
-
-        now -= timedelta(microseconds=now.microsecond)
+        now = datetime.utcnow().replace(microsecond=0)
 
         assert get_replica_atime({'scope': files1[0]['scope'], 'name': files1[0]['name'], 'rse_id': rse_id}) is None
         assert get_did_atime(scope=mock_scope, name=files1[0]['name']) is None
