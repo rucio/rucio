@@ -284,7 +284,7 @@ def list_account_attributes(
         models.Account
     ).where(
         models.Account.account == account,
-        models.Account.status == AccountStatus.ACTIVE
+        models.Account.status.in_([AccountStatus.ACTIVE, AccountStatus.SUSPENDED])
     )
     try:
         session.execute(query).scalar_one()
