@@ -14,9 +14,10 @@
 
 from typing import TYPE_CHECKING, Any, Literal, Optional
 
+import rucio.core.permission
 from rucio.common.config import config_get_bool
 from rucio.common.constants import DEFAULT_ACTIVITY, DEFAULT_VO
-from rucio.common.exception import AccessDenied
+from rucio.common.exception import AccessDenied, RuleNotFound
 from rucio.common.schema import validate_schema
 from rucio.common.types import InternalAccount, InternalScope
 from rucio.common.utils import gateway_update_return_dict
@@ -37,6 +38,10 @@ def is_multi_vo(session: "Session") -> bool:
     returns: Boolean True if running in multi-VO
     """
     return config_get_bool('common', 'multi_vo', raise_exception=False, default=False, session=session)
+
+
+def _access_denied_message_rule_id(rule_id: str, issuer: str) -> str:
+    return 'Account %s cannot retrieve replication rule with id %s. The rule is outside the account\'s authorized scopes.' % (issuer, rule_id)
 
 
 def add_replication_rule(
@@ -154,17 +159,26 @@ def get_replication_rule(rule_id: str, issuer: str, vo: str = DEFAULT_VO) -> dic
             auth_result = has_permission(issuer=issuer, vo=vo, action='access_rule_vo', kwargs=kwargs, session=session)
             if not auth_result.allowed:
                 raise AccessDenied('Account %s can not access rules at other VOs. %s' % (issuer, auth_result.message))
+
         result = rule.get_rule(rule_id, session=session)
+
+        scope = result['scope'].external
+        auth_result = has_permission(issuer=issuer, vo=vo, action='get_replication_rule', kwargs={'scope': scope, 'name': result['name']}, session=session)
+        if not auth_result.allowed:
+            raise AccessDenied(_access_denied_message_rule_id(rule_id, issuer))
+
         return gateway_update_return_dict(result, session=session)
 
 
 def list_replication_rules(
+    issuer: str,
     filters: Optional[dict[str, Any]] = None,
     vo: str = DEFAULT_VO,
 ) -> "Iterator[dict[str, Any]]":
     """
-    Lists replication rules based on a filter.
+    Lists replication rules based on a filter and issuer access.
 
+    :param issuer: The issuing account of this operation.
     :param filters: dictionary of attributes by which the results should be filtered.
     :param vo: The VO to act on.
     """
@@ -182,10 +196,11 @@ def list_replication_rules(
     else:
         account = '*'
     filters['account'] = InternalAccount(account=account, vo=vo)
+    internal_issuer = InternalAccount(issuer, vo=vo)
 
     with db_session(DatabaseOperationType.READ) as session:
         rules = rule.list_rules(filters, session=session)
-        for r in rules:
+        for r in rucio.core.permission.filter_dids(rules, internal_issuer, 'list_replication_rules', session=session):
             yield gateway_update_return_dict(r, session=session)
 
 
@@ -207,10 +222,23 @@ def list_replication_rule_history(
             auth_result = has_permission(issuer=issuer, vo=vo, action='access_rule_vo', kwargs=kwargs, session=session)
             if not auth_result.allowed:
                 raise AccessDenied('Account %s can not access rules at other VOs. %s' % (issuer, auth_result.message))
+
+        # the history outlives the rule, so its DID is also looked up in the rule history
+        try:
+            scope, name = rule.get_rule_did(rule_id, session=session)
+        except RuleNotFound:
+            # as in standard Rucio, a rule which never existed has an empty history
+            return iter(())
+
+        auth_result = has_permission(issuer=issuer, vo=vo, action='list_replication_rule_history', kwargs={'scope': scope.external, 'name': name}, session=session)
+        if not auth_result.allowed:
+            raise AccessDenied(_access_denied_message_rule_id(rule_id, issuer))
+
         return rule.list_rule_history(rule_id, session=session)
 
 
 def list_replication_rule_full_history(
+    issuer: str,
     scope: str,
     name: str,
     vo: str = DEFAULT_VO,
@@ -224,12 +252,17 @@ def list_replication_rule_full_history(
     """
     scope_internal = InternalScope(scope, vo=vo)
     with db_session(DatabaseOperationType.READ) as session:
+        auth_result = has_permission(issuer=issuer, vo=vo, action='list_replication_rule_full_history', kwargs={'scope': scope_internal.external, 'name': name}, session=session)
+        if not auth_result.allowed:
+            raise AccessDenied('Account %s cannot retrieve replication rule history of data identifier %s:%s. Either the requested scope does not exist or the account lacks required permissions.' % (issuer, scope, name))
+
         rules = rule.list_rule_full_history(scope_internal, name, session=session)
         for r in rules:
             yield gateway_update_return_dict(r, session=session)
 
 
 def list_associated_replication_rules_for_file(
+    issuer: str,
     scope: str,
     name: str,
     vo: str = DEFAULT_VO,
@@ -242,9 +275,15 @@ def list_associated_replication_rules_for_file(
     :param vo: The VO to act on.
     """
     scope_internal = InternalScope(scope, vo=vo)
+    internal_issuer = InternalAccount(issuer, vo=vo)
     with db_session(DatabaseOperationType.READ) as session:
+        auth_result = has_permission(issuer=issuer, vo=vo, action='list_associated_replication_rules_for_file', kwargs={'scope': scope, 'name': name}, session=session)
+        if not auth_result.allowed:
+            raise AccessDenied('Account %s cannot retrieve associated replication rules of data identifier %s:%s. Either the requested scope does not exist or the account lacks required permissions.' % (issuer, scope, name))
+
+        # the rules protecting a file may be set on its parent collections, which may live in other scopes
         rules = rule.list_associated_rules_for_file(scope=scope_internal, name=name, session=session)
-        for r in rules:
+        for r in rucio.core.permission.filter_dids(rules, internal_issuer, 'list_associated_replication_rules_for_file', session=session):
             yield gateway_update_return_dict(r, session=session)
 
 
@@ -363,10 +402,20 @@ def examine_replication_rule(
             auth_result = has_permission(issuer=issuer, vo=vo, action='access_rule_vo', kwargs=kwargs, session=session)
             if not auth_result.allowed:
                 raise AccessDenied('Account %s can not access rules at other VOs. %s' % (issuer, auth_result.message))
+
         result = rule.examine_rule(rule_id, session=session)
+
+        # the examination does not give the name of the DID of the rule
+        scope, name = rule.get_rule_did(rule_id, session=session)
+        auth_result = has_permission(issuer=issuer, vo=vo, action='examine_replication_rule', kwargs={'scope': scope.external, 'name': name}, session=session)
+        if not auth_result.allowed:
+            raise AccessDenied(_access_denied_message_rule_id(rule_id, issuer))
+
         result = gateway_update_return_dict(result, session=session)
         if 'transfers' in result:
-            result['transfers'] = [gateway_update_return_dict(t, session=session) for t in result['transfers']]
+            # a transfer names a file of the content of the DID, which reading the DID does not grant to read
+            transfers = rucio.core.permission.filter_dids(result['transfers'], InternalAccount(issuer, vo=vo), 'examine_replication_rule', session=session)
+            result['transfers'] = [gateway_update_return_dict(t, session=session) for t in transfers]
     return result
 
 
