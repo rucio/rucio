@@ -27,9 +27,11 @@ from rucio.db.sqla.constants import DatabaseOperationType
 from rucio.db.sqla.session import db_session
 
 if TYPE_CHECKING:
+    from collections.abc import Callable, Iterable, Iterator
+
     from sqlalchemy.orm import Session
 
-    from rucio.common.types import InternalAccount
+    from rucio.common.types import InternalAccount, InternalScope
 
 LOGGER = logging.getLogger('policy')
 
@@ -123,6 +125,19 @@ def load_permission_for_vo(vo: str) -> None:
     permission_modules[vo] = module
 
 
+def _get_policy_function(vo: str, name: str) -> "Callable[..., Any]":
+    """
+    Get a function of the permission module of a VO, loading the module if needed, see :func:`load_permission_for_vo`.
+
+    :param vo: The VO.
+    :param name: The name of the function.
+    :returns: The function of the permission module of the VO, or the generic one if that module does not define it.
+    """
+    if vo not in permission_modules:
+        load_permission_for_vo(vo)
+    return getattr(permission_modules[vo], name, None) or getattr(rucio.core.permission.generic, name)
+
+
 class PermissionResult:
     """
     Represents the result of a permission check, allowing an optional message to be
@@ -176,3 +191,82 @@ def has_permission(
     if isinstance(result, bool):
         result = PermissionResult(result)
     return result
+
+
+# ----------------------------------------------------------------------------------------------
+# Listing filters
+#
+# A listing is filtered item by item with a callable built once for the listing, rather than with `has_permission`
+# for each item. Like the permissions, the filters are those of the policy package of the VO of the issuer, falling
+# back to the generic ones, see :mod:`rucio.core.permission.generic`, for each filter the policy package does not define.
+# ----------------------------------------------------------------------------------------------
+
+def is_listing_filtered(issuer: "InternalAccount", action: str, *, session: "Session") -> bool:
+    """
+    Tell whether a listing is filtered for an account, see :func:`rucio.core.permission.generic.is_listing_filtered`.
+
+    :param issuer: The account the listing is made for.
+    :param action: The filter of the listing, e.g. 'list_dids'.
+    :param session: The database session.
+    """
+    return _get_policy_function(issuer.vo, 'is_listing_filtered')(issuer, action, session=session)
+
+
+def did_filter(issuer: "InternalAccount", action: str, *, session: "Session") -> "Callable[[Optional[InternalScope], Optional[str]], bool]":
+    """
+    Build a callable telling whether an account may see a DID, or without a name a scope, see
+    :func:`rucio.core.permission.generic.did_filter`.
+
+    :param issuer: The account the listing is made for.
+    :param action: The filter of the listing, e.g. 'list_dids'.
+    :param session: The database session.
+    """
+    return _get_policy_function(issuer.vo, 'did_filter')(issuer, action, session=session)
+
+
+def scope_filter(issuer: "InternalAccount", action: str, *, session: "Session") -> "Callable[[Optional[InternalScope]], bool]":
+    """
+    Build a callable telling whether an account may see a scope: :func:`did_filter` given no name.
+
+    :param issuer: The account the listing is made for.
+    :param action: The filter of the listing, e.g. 'list_scopes'.
+    :param session: The database session.
+    """
+    can_access = did_filter(issuer, action, session=session)
+    return lambda scope: can_access(scope, None)
+
+
+def filter_scopes(items: "Iterable[dict[str, Any]]", issuer: "InternalAccount", action: str, *, session: "Session",
+                  scope_keyword: str = "scope") -> "Iterator[dict[str, Any]]":
+    """
+    Yield the items whose scope the account may see, see :func:`scope_filter`.
+    Items standing for DIDs are filtered with :func:`filter_dids` instead.
+
+    :param items: The items, each with its scope under `scope_keyword`.
+    :param issuer: The account the listing is made for.
+    :param action: The filter of the listing, e.g. 'list_scopes'.
+    :param session: The database session.
+    :param scope_keyword: The key of the scope in the items.
+    """
+    can_access = scope_filter(issuer, action, session=session)
+    for item in items:
+        if can_access(item.get(scope_keyword)):
+            yield item
+
+
+def filter_dids(items: "Iterable[dict[str, Any]]", issuer: "InternalAccount", action: str, *, session: "Session",
+                scope_keyword: str = "scope", name_keyword: str = "name") -> "Iterator[dict[str, Any]]":
+    """
+    Yield the items whose DID the account may see, see :func:`did_filter`.
+
+    :param items: The items, each with the scope and the name of its DID under `scope_keyword` and `name_keyword`.
+    :param issuer: The account the listing is made for.
+    :param action: The filter of the listing, e.g. 'list_dids'.
+    :param session: The database session.
+    :param scope_keyword: The key of the scope in the items.
+    :param name_keyword: The key of the name in the items.
+    """
+    can_access = did_filter(issuer, action, session=session)
+    for item in items:
+        if can_access(item.get(scope_keyword), item.get(name_keyword)):
+            yield item

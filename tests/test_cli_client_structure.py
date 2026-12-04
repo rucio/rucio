@@ -23,6 +23,7 @@ from click.testing import CliRunner
 
 from rucio.cli.command import main as rucio_cli
 from rucio.cli.utils import StrOrBoolType
+from rucio.client.scopeclient import ScopeClient
 from rucio.common.exception import RucioException
 from rucio.common.utils import generate_uuid
 from rucio.tests.common import account_name_generator, execute, execute_cli, file_generator, rse_name_generator, scope_name_generator, with_each_cli_renderer
@@ -415,6 +416,31 @@ def test_did(rucio_client, root_account, file_config_mock):
     assert exitcode == 0
     assert "ERROR" not in err
     assert dataset in [dataset for dataset in rucio_client.list_dids(scope=scope, filters=[], did_type="dataset")]
+
+
+@with_each_cli_renderer
+def test_did_list_scope_not_listed(rucio_client, root_account, file_config_mock, monkeypatch):
+    """CLI (DID): The DIDs of a scope are listed even if it is not among the scopes the account lists, the server deciding"""
+    scope = scope_name_generator()
+    rucio_client.add_scope(account=root_account.external, scope=scope)
+    dataset = file_generator().split("/")[-1]
+    rucio_client.add_did(scope=scope, name=dataset, did_type="dataset")
+    # e.g. with RBAC, an account may list the DIDs of a scope its roles do not list
+    monkeypatch.setattr(ScopeClient, "list_scopes", lambda self, *args, **kwargs: [])
+
+    exitcode, out, err = execute_cli(f"rucio did list {scope}:* --short")
+    assert exitcode == 0, err
+    assert f"{scope}:{dataset}" in out
+
+
+@with_each_cli_renderer
+def test_did_remove_failure(rucio_client, root_account, file_config_mock):
+    """CLI (DID): Removing a DID fails with the error of the server, here as the DID does not exist"""
+    scope = scope_name_generator()
+    rucio_client.add_scope(account=root_account.external, scope=scope)
+
+    exitcode, _, _ = execute_cli(f"rucio did remove {scope}:{generate_uuid()}")
+    assert exitcode != 0
 
 
 @with_each_cli_renderer
