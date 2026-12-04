@@ -991,9 +991,14 @@ class FTS3Transfertool(Transfertool):
         )
         return jobs
 
-    def _file_from_transfer(self, transfer: "DirectTransfer", job_params: dict[str, str]) -> dict[str, Any]:
+    def _file_from_transfer(self, transfer: "DirectTransfer", job_params: dict[str, Union[str, bool]]) -> dict[str, Any]:
         rws = transfer.rws
-        checksum_to_use = _pick_fts_checksum(transfer, path_strategy=job_params['verify_checksum'])
+        path_strategy = job_params.get('verify_checksum')
+
+        if isinstance(path_strategy, str):
+            checksum_to_use = _pick_fts_checksum(transfer, path_strategy=path_strategy)
+        else:
+            checksum_to_use = None
         t_file = {
             'sources': [transfer.source_url(s) for s in transfer.sources],
             'destinations': [transfer.dest_url],
@@ -1021,15 +1026,17 @@ class FTS3Transfertool(Transfertool):
 
         if self.token:
             t_file['source_tokens'] = []
+            unmanaged_tokens = config_get_bool('conveyor', 'fts_unmanaged_tokens', raise_exception=False, default=False)
+            extra_scopes = None if unmanaged_tokens else ['offline_access']
             for source in transfer.sources:
                 src_audience = determine_audience_for_rse(rse_id=source.rse.id)
-                src_scope = determine_scope_for_rse(rse_id=source.rse.id, scopes=['storage.read'], extra_scopes=['offline_access'])
+                src_scope = determine_scope_for_rse(rse_id=source.rse.id, scopes=['storage.read'], extra_scopes=extra_scopes)
                 t_file['source_tokens'].append(request_token(src_audience, src_scope))
 
             dst_audience = determine_audience_for_rse(transfer.dst.rse.id)
             # FIXME: At the time of writing, StoRM requires `storage.read` in
             # order to perform a stat operation.
-            dst_scope = determine_scope_for_rse(transfer.dst.rse.id, scopes=['storage.modify', 'storage.read'], extra_scopes=['offline_access'])
+            dst_scope = determine_scope_for_rse(transfer.dst.rse.id, scopes=['storage.modify', 'storage.read'], extra_scopes=extra_scopes)
             t_file['destination_tokens'] = [request_token(dst_audience, dst_scope)]
 
         if isinstance(self.scitags_exp_id, int):
@@ -1047,15 +1054,22 @@ class FTS3Transfertool(Transfertool):
 
         return t_file
 
-    def submit(self, transfers: "Sequence[DirectTransfer]", job_params: dict[str, str], timeout: Optional[int] = None) -> str:
+    def submit(self, transfers: "Sequence[DirectTransfer]", job_params: dict[str, Union[str, bool]], timeout: Optional[int] = None) -> str:
         """
         Submit transfers to FTS3 via JSON.
+
+        When conveyor->fts_unmanaged_tokens is enabled, the job is submitted with
+        unmanaged_tokens set, which tells FTS not to refresh the transfer tokens.
+        The offline_access scope is then not requested for the source and destination
+        tokens, as FTS has no refresh token to use.
 
         :param files:        List of dictionaries describing the file transfers.
         :param job_params:   Dictionary containing key/value pairs, for all transfers.
         :param timeout:      Timeout in seconds.
         :returns:            FTS transfer identifier.
         """
+        job_params = job_params.copy()
+
         files = []
         for transfer in transfers:
             files.append(self._file_from_transfer(transfer, job_params))
@@ -1068,11 +1082,14 @@ class FTS3Transfertool(Transfertool):
         transfer_id = None
         expected_transfer_id = None
         if self.deterministic_id:
-            job_params = job_params.copy()
             job_params["id_generator"] = "deterministic"
             job_params["sid"] = files[0]['metadata']['request_id']
             expected_transfer_id = self.__get_deterministic_id(job_params["sid"])
             self.logger(logging.DEBUG, "Submit bulk transfers in deterministic mode, sid %s, expected transfer id: %s", job_params["sid"], expected_transfer_id)
+
+        # Instruct FTS to not manage the token lifecycle (i.e. refresh)
+        if self.token and config_get_bool('conveyor', 'fts_unmanaged_tokens', raise_exception=False, default=False):
+            job_params['unmanaged_tokens'] = True
 
         # bulk submission
         params_dict = {'files': files, 'params': job_params}

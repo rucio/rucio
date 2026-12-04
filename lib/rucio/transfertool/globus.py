@@ -121,7 +121,7 @@ class GlobusTransferTool(Transfertool):
 
         return grouped_jobs
 
-    def submit(self, transfers: "Iterable[DirectTransfer]", job_params: dict[str, str], timeout: Optional[int] = None) -> str:
+    def submit(self, transfers: "Iterable[DirectTransfer]", job_params: dict[str, Union[str, bool]], timeout: Optional[int] = None) -> str:
         """
         Submit a bulk transfer to globus API
 
