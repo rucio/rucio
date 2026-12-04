@@ -64,8 +64,12 @@ if __name__ == "__main__":
 
     if use_multi_host:
         multi_host_servers = config_get_list('client', 'multi_host_servers')
+        configmap = {}
         for host in multi_host_servers:
             config = config_get(host, 'config_file')
+            configmap[host] = config
+        for host in multi_host_servers:
+            config = configmap[host]
             clean_cached_config()
             os.environ['RUCIO_CONFIG'] = config
             print('Result from {}.'.format(host))
