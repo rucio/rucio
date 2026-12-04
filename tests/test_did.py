@@ -79,9 +79,8 @@ class TestDIDCore:
 
         add_did(scope=mock_scope, name=tmp_dsn1, did_type=DIDType.DATASET, account=root_account)
         add_did(scope=mock_scope, name=tmp_dsn2, did_type=DIDType.DATASET, account=root_account)
-        now = datetime.utcnow()
+        now = datetime.utcnow().replace(microsecond=0)
 
-        now -= timedelta(microseconds=now.microsecond)
         assert get_did_atime(scope=mock_scope, name=tmp_dsn1) is None
         assert get_did_atime(scope=mock_scope, name=tmp_dsn2) is None
 
