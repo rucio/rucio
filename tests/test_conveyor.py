@@ -11,12 +11,13 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import json
 import logging
 import threading
 import time
 from datetime import datetime, timedelta
 from tempfile import TemporaryDirectory
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 
 import pytest
@@ -699,6 +700,29 @@ def test_receiver_archiving(vo, did_factory, root_account, caches_mock, scitags_
             RECEIVER_GRACEFUL_STOP.set()
             receiver_thread.join(timeout=5)
             RECEIVER_GRACEFUL_STOP.clear()
+
+
+def test_receiver_uses_given_logger():
+    """
+    Ensure that the receiver logs through the logger it was given, not through the root logger
+    """
+    logger = MagicMock()
+    receiver_listener = Receiver(broker='localhost', id_='0', total_threads=1, transfer_stats_manager=MagicMock(), all_vos=True, logger=logger)
+
+    receiver_listener.on_error(MagicMock(body='broker error'))
+    logger.assert_called_once_with(logging.ERROR, '[localhost] broker error')
+
+    logger.reset_mock()
+    msg = {
+        'job_metadata': {'issuer': 'rucio'},
+        'job_state': 'FINISHED',
+        'file_metadata': {'request_id': generate_uuid()},
+    }
+    with patch('rucio.daemons.conveyor.receiver.FTS3CompletionMessageTransferStatusReport', side_effect=Exception('report error')):
+        receiver_listener.on_message(MagicMock(body=json.dumps(msg)))
+    logger.assert_called_once()
+    assert logger.call_args.args[0] == logging.CRITICAL
+    assert 'report error' in logger.call_args.args[1]
 
 
 @skip_rse_tests_with_accounts

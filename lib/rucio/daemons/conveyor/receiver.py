@@ -63,6 +63,7 @@ class Receiver:
             transfer_stats_manager: request_core.TransferStatsManager,
             all_vos: bool = False,
             voname: Optional[str] = None,
+            logger: "LoggerFunction" = logging.log,
     ):
         self.__all_vos = all_vos
         self.__voname = voname
@@ -70,10 +71,11 @@ class Receiver:
         self.__id = id_
         self.__total_threads = total_threads
         self._transfer_stats_manager = transfer_stats_manager
+        self.__logger = logger
 
     @METRICS.count_it
     def on_error(self, frame: "Frame") -> None:
-        logging.error('[%s] %s' % (self.__broker, frame.body))
+        self.__logger(logging.ERROR, '[%s] %s' % (self.__broker, frame.body))
 
     @METRICS.count_it
     def on_message(self, frame: "Frame") -> None:
@@ -92,7 +94,7 @@ class Receiver:
             if 'job_state' in msg.keys() and (str(msg['job_state']) != 'ACTIVE' or msg.get('job_multihop', False) is True):
                 METRICS.counter('message_rucio').inc()
 
-                self._perform_request_update(msg)
+                self._perform_request_update(msg, logger=self.__logger)
 
     @transactional_session
     def _perform_request_update(
@@ -107,7 +109,7 @@ class Receiver:
         try:
             tt_status_report = FTS3CompletionMessageTransferStatusReport(external_host, request_id=request_id, fts_message=msg)
             if tt_status_report.get_db_fields_to_update(session=session, logger=logger):  # type: ignore
-                logging.info('RECEIVED %s', tt_status_report)
+                logger(logging.INFO, 'RECEIVED %s', tt_status_report)
 
                 ret = transfer_core.update_transfer_state(
                     tt_status_report=tt_status_report,
@@ -120,7 +122,7 @@ class Receiver:
                 else:
                     METRICS.counter('update_request_state.{updated}').labels(updated=False).inc()
         except Exception:
-            logging.critical(traceback.format_exc())
+            logger(logging.CRITICAL, traceback.format_exc())
 
 
 def receiver(
@@ -203,6 +205,7 @@ def receiver(
                             transfer_stats_manager=transfer_stats_manager,
                             all_vos=all_vos,
                             voname=voname,
+                            logger=logger,
                         ))
                     conn.connect(wait=True, **auth_kwargs)
                     conn.subscribe(destination=destination, id='rucio-messaging-fts3', ack='auto')
