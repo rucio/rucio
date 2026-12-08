@@ -135,6 +135,9 @@ def request_token(audience: str, scope: str, use_cache: bool = True) -> Optional
         return token
 
     try:
+        logging.debug('Requesting a token with audience "%s" and scope "%s"',
+                      audience,
+                      scope)
         response = requests.post(url=OIDC_PROVIDER_ENDPOINT,
                                  auth=(OIDC_CLIENT_ID, OIDC_CLIENT_SECRET),
                                  data={'grant_type': 'client_credentials',
@@ -144,7 +147,10 @@ def request_token(audience: str, scope: str, use_cache: bool = True) -> Optional
         payload = response.json()
         token = payload['access_token']
     except Exception:
-        logging.debug('Failed to procure a token', exc_info=True)
+        logging.error('Failed to procure a token  with audience "%s" and scope "%s"',
+                      audience,
+                      scope,
+                      exc_info=True)
         return None
 
     if use_cache:

@@ -114,6 +114,11 @@ class DidColumnMeta(DidMetaPlugin):
         :param recursive: Option to propagate the metadata updates to child content.
         :param session: The database session in use.
         """
+        # OpenData membership is managed exclusively by the OpenData core.
+        if 'is_opendata' in metadata:
+            raise exception.UnsupportedOperation(
+                "'is_opendata' is a read-only system attribute"
+            )
         did_query = session.query(models.DataIdentifier).with_hint(models.DataIdentifier, "INDEX(DIDS DIDS_PK)",
                                                                    'oracle').filter_by(scope=scope, name=name)
         if did_query.one_or_none() is None:
@@ -123,7 +128,7 @@ class DidColumnMeta(DidMetaPlugin):
         for key, value in metadata.items():
             if key == 'eol_at' and isinstance(value, str):
                 try:
-                    eol_at = datetime.strptime(value, '%Y-%M-%d')
+                    eol_at = datetime.strptime(value, '%Y-%m-%d')
                     rowcount = did_query.update({'eol_at': eol_at}, synchronize_session='fetch')
                 except TypeError as error:
                     raise exception.InvalidValueForKey(error)

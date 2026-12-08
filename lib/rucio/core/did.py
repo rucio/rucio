@@ -430,6 +430,10 @@ def __add_files_to_archive(
             continue
 
         if row.did_scope is None:
+            if 'is_opendata' in file or 'is_opendata' in file.get('meta', {}):
+                raise exception.UnsupportedOperation(
+                    "'is_opendata' is a read-only system attribute"
+                )
             new_did = {}
             new_did.update((k, v) for k, v in file.items() if k != 'meta')
             for key in file.get('meta', {}):
@@ -1992,12 +1996,12 @@ def get_did(scope: "InternalScope", name: str, dynamic_depth: "Optional[DIDType]
     if did.did_type == DIDType.FILE:
         return {'scope': did.scope, 'name': did.name, 'type': did.did_type,
                 'account': did.account, 'bytes': bytes_, 'length': 1,
-                'md5': did.md5, 'adler32': did.adler32}
+                'md5': did.md5, 'adler32': did.adler32, 'accessed_at': did.accessed_at}
     else:
         return {'scope': did.scope, 'name': did.name, 'type': did.did_type,
                 'account': did.account, 'open': did.is_open,
                 'monotonic': did.monotonic, 'expired_at': did.expired_at,
-                'length': length, 'bytes': bytes_}
+                'length': length, 'bytes': bytes_, 'accessed_at': did.accessed_at}
 
 
 @transactional_session
@@ -2479,7 +2483,6 @@ def touch_dids(
     """
 
     now = datetime.utcnow()
-    none_value = None
     try:
         for did in dids:
             stmt = update(
@@ -2490,7 +2493,7 @@ def touch_dids(
                      models.DataIdentifier.did_type == did['type'])
             ).values({
                 models.DataIdentifier.accessed_at: did.get('accessed_at') or now,
-                models.DataIdentifier.access_cnt: case((models.DataIdentifier.access_cnt == none_value, 1),
+                models.DataIdentifier.access_cnt: case((models.DataIdentifier.access_cnt == null(), 1),
                                                        else_=(models.DataIdentifier.access_cnt + 1))  # type: ignore
             }).execution_options(
                 synchronize_session=False
