@@ -592,7 +592,10 @@ class ListReplicas(ErrorHandlingMethodView):
                     description: "datetime object (UTC time), only return replicas updated after this time"
                     type: string
                   nrandom:
-                    description: "The maximum number of replicas to return."
+                    description: "The maximum number of replicas to query."
+                    type: integer
+                  top:
+                    description: "After sorting, how many replicas to return."
                     type: integer
         responses:
           200:
@@ -682,6 +685,9 @@ class ListReplicas(ErrorHandlingMethodView):
         rse_expression = param_get(parameters, 'rse_expression', default=None)
         all_states = param_get_bool(parameters, 'all_states', default=False)
         domain = param_get(parameters, 'domain', default=None)
+        top = param_get(parameters, 'top', default=None)
+        if top is not None:
+            top = int(top)
         if 'signature_lifetime' in parameters:
             signature_lifetime = param_get(parameters, 'signature_lifetime')
         else:
@@ -744,7 +750,7 @@ class ListReplicas(ErrorHandlingMethodView):
                     rfile['pfns'] = dict(_sorted_with_priorities(replicas=rfile['pfns'],
                                                                  # Lan replicas sorted by priority; followed by wan replicas sorted by selection criteria
                                                                  sorted_pfns=chain(sorted(lanreplicas.keys(), key=lambda pfn: lanreplicas[pfn][1]),
-                                                                                   sort_replicas(wanreplicas, client_location, selection=select)),
+                                                                                   sort_replicas(wanreplicas, client_location, selection=select, top=top)),
                                                                  limit=limit))
                     yield rfile
 

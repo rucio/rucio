@@ -279,7 +279,8 @@ def filter_replicas_by_site(
 def sort_replicas(
         dictreplica: dict[str, Any],
         client_location: 'IPDict',
-        selection: Optional[str] = None
+        selection: Optional[str] = None,
+        top: Optional[int] = None
 ) -> list[str]:
     """
     General sorting method for a dictionary of replicas. Returns the List of replicas.
@@ -288,6 +289,7 @@ def sort_replicas(
     :param client_location: Location dictionary containing {'ip', 'fqdn', 'site', 'latitude', 'longitude'}
     :param selection: the selected sorting algorithm.
     :param default: the default sorting algorithm (random, if not defined).
+    :param top: How many replicas to return. By default all replicas as returned.
     :returns: the keys of dictreplica in a sorted list.
     """
     if len(dictreplica) == 0:
@@ -312,6 +314,9 @@ def sort_replicas(
         replicas = sort_custom(dictreplica, client_location)
     elif selection == 'random':
         replicas = sort_random(dictreplica)
+
+    if top is not None:
+        replicas = replicas[:top]
 
     return replicas
 
