@@ -174,7 +174,29 @@ def is_elasticsearch_available(
         return False
 
 
+def is_kafka_available(host: str = 'kafka', port: int = 9092) -> bool:
+    """
+    Return True when Kafka is available
+    """
+    from rucio.common.extra import import_extras
+    # first try and import, and if you can't, then kafka api isn't available
+    if not import_extras(['confluent_kafka'])['confluent_kafka']:
+        return False
+
+    # try to interact with kafka
+    try:
+        from confluent_kafka.admin import AdminClient
+        admin = AdminClient({'bootstrap.servers': f'{host}:{port}'})
+        admin.list_topics(timeout=5)
+    except Exception:
+        return False
+
+    return True
+
+
 skip_missing_elasticsearch_influxdb_in_env = pytest.mark.skipif(not (is_influxdb_available() and is_elasticsearch_available()), reason='influxdb is not available')
+
+skip_missing_kafka_in_env = pytest.mark.skipif(not is_kafka_available(), reason='kafka is not available')
 
 
 def get_long_vo() -> str:
