@@ -14,6 +14,7 @@
 
 from typing import TYPE_CHECKING, Any, Optional
 
+import rucio.core.permission
 from rucio.common import exception
 from rucio.common.constants import DEFAULT_VO
 from rucio.common.types import InternalAccount, InternalScope
@@ -30,21 +31,25 @@ if TYPE_CHECKING:
 
 
 def list_exceptions(
+    issuer: str,
     exception_id: Optional[str] = None,
     states: Optional["Iterable[LifetimeExceptionsState]"] = None,
     vo: str = DEFAULT_VO,
 ) -> 'Iterator[dict[str, Any]]':
     """
-    List exceptions to Lifetime Model.
+    List exceptions to Lifetime Model, those of the DIDs the issuer can read.
 
+    :param issuer:     The issuer account.
     :param id:         The id of the exception
     :param states:     The states to filter
     :param vo:         The VO to act on
     """
 
+    internal_issuer = InternalAccount(issuer, vo=vo)
     with db_session(DatabaseOperationType.READ) as session:
         exceptions = lifetime_exception.list_exceptions(exception_id=exception_id, states=states, session=session)
-        for e in exceptions:
+        # an exception names its DID, so that the exceptions of the DIDs the issuer cannot read are left out
+        for e in rucio.core.permission.filter_dids(exceptions, internal_issuer, 'list_exceptions', session=session):
             if vo == e['scope'].vo:
                 yield gateway_update_return_dict(e, session=session)
 
@@ -71,10 +76,14 @@ def add_exception(
     """
 
     internal_account = InternalAccount(account, vo=vo)
-    for did in dids:
-        did['scope'] = InternalScope(did['scope'], vo=vo)
 
     with db_session(DatabaseOperationType.WRITE) as session:
+        # the result tells whether each DID exists, and its type, so the requester must read them
+        for did in dids:
+            auth_result = permission.has_permission(issuer=account, vo=vo, action='get_did', kwargs={'scope': did['scope'], 'name': did['name']}, session=session)
+            if not auth_result.allowed:
+                raise exception.AccessDenied('Account %s cannot request a lifetime exception for data identifier %s:%s. Either the requested scope does not exist or the account lacks required permissions.' % (account, did['scope'], did['name']))
+            did['scope'] = InternalScope(did['scope'], vo=vo)
         exceptions = lifetime_exception.add_exception(dids=dids, account=internal_account, pattern=pattern, comments=comments, expires_at=expires_at, session=session)
 
     for key in exceptions:
