@@ -13,11 +13,12 @@
 # limitations under the License.
 
 from datetime import datetime, timedelta
+from unittest import mock
 
 import pytest
 
 from rucio.common import exception
-from rucio.common.exception import DataIdentifierAlreadyExists, DataIdentifierNotFound, DuplicateContent, FileAlreadyExists, FileConsistencyMismatch, InvalidPath, ScopeNotFound, UnsupportedOperation, UnsupportedStatus
+from rucio.common.exception import AccessDenied, DataIdentifierAlreadyExists, DataIdentifierNotFound, DuplicateContent, FileAlreadyExists, FileConsistencyMismatch, InvalidPath, ScopeNotFound, UnsupportedOperation, UnsupportedStatus
 from rucio.common.types import InternalScope
 from rucio.common.utils import generate_uuid
 from rucio.core.did import (
@@ -41,6 +42,7 @@ from rucio.core.did import (
     set_status,
     touch_dids,
 )
+from rucio.core.permission import PermissionResult
 from rucio.core.replica import add_replica, get_replica
 from rucio.db.sqla import models
 from rucio.db.sqla.constants import DatabaseOperationType, DIDType
@@ -493,6 +495,16 @@ class TestDIDGateway:
         assert st
         with pytest.raises(DataIdentifierNotFound):
             did.set_new_dids([{'scope': 'dummyscope', 'name': 'dummyname', 'did_type': DIDType.DATASET}], None, vo=vo)
+
+    @pytest.mark.parametrize('open_', [True, False])
+    def test_set_status_passes_open_to_permission_check(self, vo, open_):
+        """ DATA IDENTIFIERS (Gateway): set_status passes the requested open status to the permission check """
+        with mock.patch('rucio.gateway.permission.has_permission', return_value=PermissionResult(False)) as has_permission:
+            with pytest.raises(AccessDenied):
+                did.set_status(scope='mock', name='mock', issuer='root', vo=vo, open=open_)
+        has_permission.assert_called_once()
+        assert has_permission.call_args.kwargs['action'] == 'set_status'
+        assert has_permission.call_args.kwargs['kwargs']['open'] is open_
 
 
 class TestDIDClients:
