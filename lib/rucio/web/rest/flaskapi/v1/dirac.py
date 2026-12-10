@@ -19,7 +19,7 @@ from rucio.common.exception import AccessDenied, DatabaseException, DataIdentifi
 from rucio.common.utils import parse_response
 from rucio.gateway.dirac import add_files
 from rucio.web.rest.flaskapi.authenticated_bp import AuthenticatedBlueprint
-from rucio.web.rest.flaskapi.v1.common import ErrorHandlingMethodView, generate_http_error_flask, json_parameters, param_get, param_get_bool, response_headers
+from rucio.web.rest.flaskapi.v1.common import ErrorHandlingMethodView, generate_http_error_flask, json_parameters, param_get, param_get_bool, refuse_when_rbac_enabled, response_headers
 
 
 class AddFiles(ErrorHandlingMethodView):
@@ -101,6 +101,8 @@ class AddFiles(ErrorHandlingMethodView):
 
 def blueprint(with_doc=False):
     bp = AuthenticatedBlueprint('dirac', __name__, url_prefix='/dirac')
+    # it creates and attaches the collections of the namespace of the files, which RBAC does not check
+    bp.before_request(refuse_when_rbac_enabled('dirac'))
 
     add_file_view = AddFiles.as_view('addfiles')
     bp.add_url_rule('/addfiles', view_func=add_file_view, methods=[HTTPMethod.POST.value])

@@ -20,7 +20,16 @@ from rucio.common.utils import render_json
 from rucio.core.opendata import validate_opendata_did_state
 from rucio.gateway import opendata
 from rucio.web.rest.flaskapi.authenticated_bp import AuthenticatedBlueprint
-from rucio.web.rest.flaskapi.v1.common import ErrorHandlingMethodView, check_accept_header_wrapper_flask, generate_http_error_flask, json_parameters, param_get, parse_scope_name, response_headers
+from rucio.web.rest.flaskapi.v1.common import (
+    ErrorHandlingMethodView,
+    check_accept_header_wrapper_flask,
+    generate_http_error_flask,
+    json_parameters,
+    param_get,
+    parse_scope_name,
+    refuse_when_rbac_enabled,
+    response_headers,
+)
 
 
 class OpenDataView(ErrorHandlingMethodView):
@@ -588,6 +597,8 @@ class OpenDataDIDsView(ErrorHandlingMethodView):
 
 def blueprint() -> "Blueprint":
     bp = AuthenticatedBlueprint("opendata", __name__, url_prefix="/opendata")
+    # RBAC does not support the open data endpoints yet
+    bp.before_request(refuse_when_rbac_enabled('opendata'))
 
     opendata_view = OpenDataView.as_view("opendata")
     bp.add_url_rule("/dids", view_func=opendata_view, methods=[HTTPMethod.GET.value])
