@@ -14,7 +14,7 @@
 
 from datetime import datetime
 from json import dumps, loads
-from typing import Any, Optional
+from typing import TYPE_CHECKING, Any, Literal, Optional, Union
 from urllib.parse import quote_plus
 
 from requests.status_codes import codes
@@ -22,6 +22,11 @@ from requests.status_codes import codes
 from rucio.client.baseclient import BaseClient, choice
 from rucio.common.constants import HTTPMethod
 from rucio.common.utils import build_url, chunks, render_json
+
+if TYPE_CHECKING:
+    from collections.abc import Iterable
+
+    from rucio.common.types import IPWithLocationDict
 
 
 class ReplicaClient(BaseClient):
@@ -153,12 +158,23 @@ class ReplicaClient(BaseClient):
         exc_cls, exc_msg = self._get_exception(headers=r.headers, status_code=r.status_code, data=r.content)
         raise exc_cls(exc_msg)
 
-    def list_replicas(self, dids, schemes=None, ignore_availability=True,
-                      all_states=False, metalink=False, rse_expression=None,
-                      client_location=None, sort=None, domain=None,
-                      signature_lifetime=None, nrandom=None,
-                      resolve_archives=True, resolve_parents=False,
-                      updated_after=None):
+    def list_replicas(
+            self,
+            dids: "Iterable[dict[str, str]]",
+            schemes: "Optional[Iterable[str]]" = None,
+            ignore_availability: Optional[bool] = True,
+            all_states: bool = False,
+            metalink: bool = False,
+            rse_expression: Optional[str] = None,
+            client_location: "Optional[IPWithLocationDict]" = None,
+            sort: Optional[str] = None,
+            domain: Optional[Literal['lan', 'wan', 'all']] = None,
+            signature_lifetime: Optional[int] = None,
+            nrandom: Optional[int] = None,
+            resolve_archives: bool = True,
+            resolve_parents: bool = False,
+            updated_after: Optional[Union[datetime, str]] = None
+        ) -> "Iterable[dict[str, Any]]":
         """
         List file replicas for a list of data identifiers (DIDs).
 
