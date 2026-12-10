@@ -102,6 +102,51 @@ def test_add_list_bad_replicas(rse_factory, mock_scope, root_account):
     assert r == output
 
 
+@pytest.mark.noparallel(reason='calls list_bad_replicas() which acts on all bad replicas without any filtering')
+def test_declare_bad_replicas_mixed_protocols(rse_factory, mock_scope, root_account):
+    """ REPLICA (CORE): Declare bad replicas with PFNs using different protocols"""
+
+    nbfiles = 3
+
+    # Create two RSEs with different protocol schemes
+    _, rse1_id = rse_factory.make_posix_rse(deterministic=True)
+    _, rse2_id = rse_factory.make_mock_rse(deterministic=True)
+
+    files1 = [{'scope': mock_scope, 'name': 'file_%s' % generate_uuid(), 'bytes': 1, 'adler32': '0cc737eb', 'meta': {'events': 10}} for _ in range(nbfiles)]
+    files2 = [{'scope': mock_scope, 'name': 'file_%s' % generate_uuid(), 'bytes': 1, 'adler32': '0cc737eb', 'meta': {'events': 10}} for _ in range(nbfiles)]
+
+    add_replicas(rse_id=rse1_id, files=files1, account=root_account, ignore_availability=True)
+    add_replicas(rse_id=rse2_id, files=files2, account=root_account, ignore_availability=True)
+
+    # Get PFNs with different schemes
+    pfns_rse1 = []
+    for replica in list_replicas(dids=[{'scope': f['scope'], 'name': f['name'], 'type': DIDType.FILE} for f in files1], schemes=['file']):
+        pfns_rse1.extend(replica['rses'][rse1_id])
+
+    pfns_rse2 = []
+    for replica in list_replicas(dids=[{'scope': f['scope'], 'name': f['name'], 'type': DIDType.FILE} for f in files2], schemes=['mock']):
+        pfns_rse2.extend(replica['rses'][rse2_id])
+
+    assert len(pfns_rse1) == nbfiles
+    assert len(pfns_rse2) == nbfiles
+    assert pfns_rse1[0].startswith('file://')
+    assert pfns_rse2[0].startswith('mock://')
+
+    # Declare bad replicas with mixed protocol PFNs — previously raised InvalidType
+    mixed_pfns = pfns_rse1 + pfns_rse2
+    r = declare_bad_file_replicas(mixed_pfns, 'This is a good reason', root_account)
+    assert r == {}
+
+    # Verify all replicas from both RSEs were declared bad
+    bad_replicas = list_bad_replicas()
+    declared_bad = set()
+    for badrep in bad_replicas:
+        if badrep['rse_id'] in (rse1_id, rse2_id):
+            declared_bad.add((str(badrep['scope']), badrep['name']))
+    expected = {(str(f['scope']), f['name']) for f in files1 + files2}
+    assert declared_bad == expected
+
+
 @pytest.mark.noparallel(reason='runs necromancer which acts on all bad replicas without any filtering')
 @pytest.mark.parametrize("file_config_mock", [{
     "overrides": [('necromancer', 'max_bad_replicas_backlog_count', '20')]
