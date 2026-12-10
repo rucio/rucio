@@ -541,3 +541,76 @@ class TestJudgeRepairer:
         assert (lock_states[rse_old_id] == LockState.STUCK)
         assert (RuleState.STUCK == get_rule(rule_id)['state'])
         assert (get_rule(rule_id)['error'] == 'Found stuck locks on RSEs not matching target expression: %s (1)' % rse_old)
+
+    @pytest.mark.parametrize('grouping', ['NONE', 'ALL', 'DATASET'])
+    def test_to_repair_a_rule_with_stuck_lock_and_enough_other_locks(self, grouping):
+        """ JUDGE REPAIRER: Test that removing a surplus stuck lock decreases the lock_cnt of its replica"""
+        rule_repairer(once=True)  # Clean out the repairer
+        scope = InternalScope('mock', **self.vo)
+        rse_stuck, rse_stuck_id = self.rse_factory.make_mock_rse()
+        rse_ok, rse_ok_id = self.rse_factory.make_mock_rse()
+        # Set an RSE attribute to be used as an RSE expression later on
+        tag = tag_generator()
+        add_rse_attribute(rse_stuck_id, tag, True)
+        # Set unlimited quota for both RSEs
+        with db_session(DatabaseOperationType.WRITE) as session:
+            set_local_account_limit(self.jdoe, rse_stuck_id, -1, session=session)
+            set_local_account_limit(self.jdoe, rse_ok_id, -1, session=session)
+
+        # Add a file to RSE4 and the OK RSE
+        files = create_files(1, scope, [self.rse4_id, rse_ok_id], bytes_=100)
+        file = files[0]
+        # Create a dataset containing the file
+        dataset = did_name_generator('dataset')
+        add_did(scope, dataset, DIDType.DATASET, self.jdoe)
+        attach_dids(scope, dataset, files, self.jdoe)
+
+        # The rule needs one copy on rse_stuck. This creates a replica in state C (copying) with lock_cnt=1, a REPLICATING lock and a transfer request.
+        rule_id = add_rule(dids=[{'scope': scope, 'name': dataset}], account=self.jdoe, copies=1, rse_expression=tag, grouping=grouping, weight=None, lifetime=None, locked=False, subscription_id=None)[0]
+        # Moves the lock and the rule to STUCK. Does not touch the replica.
+        failed_transfer(scope=scope, name=file['name'], rse_id=rse_stuck_id)
+        rule = get_rule(rule_id)
+        replica_for_rse_stuck = get_replica(scope=scope, name=file['name'], rse_id=rse_stuck_id)
+        assert RuleState.STUCK == rule['state']
+        assert replica_for_rse_stuck['lock_cnt'] == 1
+
+        # Give the rule a second, OK lock so that the stuck lock is surplus. No API can do this, so write it to the database. rse_ok must match the RSE expression, otherwise the repairer ignores its lock.
+        add_rse_attribute(rse_ok_id, tag, True)
+        delete_rse_expression_from_cache(tag)
+        with db_session(DatabaseOperationType.WRITE) as session:
+            # Add a lock in OK state for the same rule
+            session.add(models.ReplicaLock(rule_id=rule_id, rse_id=rse_ok_id, scope=scope, name=file['name'], account=self.jdoe, bytes=100, state=LockState.OK))
+
+            # Fetch the OK replica
+            get_replica_stmt = select(
+                models.RSEFileAssociation
+            ).where(
+                and_(
+                    models.RSEFileAssociation.scope == scope,
+                    models.RSEFileAssociation.name == file['name'],
+                    models.RSEFileAssociation.rse_id == rse_ok_id)
+            )
+            replica_for_rse_ok = session.execute(get_replica_stmt).scalar_one()
+            # Make sure its lock_cnt and tombstone attributes are correct
+            replica_for_rse_ok.lock_cnt += 1
+            replica_for_rse_ok.tombstone = None
+
+            # Fetch the rule
+            stmt = select(
+                models.ReplicationRule
+            ).where(
+                models.ReplicationRule.id == rule_id
+            )
+            rule_row = session.execute(stmt).scalar_one()
+            # Increase its locks_ok_cnt
+            rule_row.locks_ok_cnt += 1
+
+        rule_repairer(once=True)
+
+        # There should only be 1 lock left, the OK one
+        replica_locks = get_replica_locks(scope=scope, name=file['name'])
+        assert {lock.rse_id for lock in replica_locks} == {rse_ok_id}
+        # The replica on the stuck RSE has no locks left
+        stuck_replica = get_replica(scope=scope, name=file['name'], rse_id=rse_stuck_id)
+        assert stuck_replica['lock_cnt'] == 0
+        assert stuck_replica['tombstone'] is not None
