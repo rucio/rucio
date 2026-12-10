@@ -598,6 +598,18 @@ def test_replica(mock_scope, rucio_client, did_factory, rse_factory, file_config
     pfn = list(pfn)[0]
     assert pfn in out
 
+    scheme = rucio_client.get_rse(mock_rse)["protocols"][0]['scheme']
+    cmd = f"rucio replica list file {scope}:{name} --protocols {scheme}"
+    exitcode, out, err = execute_cli(cmd)
+    assert name in out
+    assert exitcode == 0
+
+    # Check for multiple filters
+    cmd = f"rucio replica list file {scope}:{name} --protocols {scheme},root"
+    exitcode, out, err = execute_cli(cmd)
+    assert name in out
+    assert exitcode == 0
+
     cmd = f"rucio replica remove {scope}:{name} --rse {mock_rse}"
     exitcode, _, err = execute_cli(cmd)
     assert exitcode == 0

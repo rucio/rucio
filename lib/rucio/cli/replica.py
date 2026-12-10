@@ -21,7 +21,7 @@ import click
 import tabulate
 from rich.text import Text
 
-from rucio.cli.utils import RichCLITheme, RichUtils, get_scope
+from rucio.cli.utils import DSVType, RichCLITheme, RichUtils, get_scope
 from rucio.common.client import detect_client_location
 from rucio.common.constants import ReplicaState
 from rucio.common.exception import InputValidationError, InvalidObject
@@ -46,7 +46,7 @@ def replica_list():
 
 @replica_list.command("file")
 @click.argument("dids", nargs=-1)
-@click.option("--protocols", help="Protocol used to access a replicas (i.e. https, root)")
+@click.option("--protocols", help="Protocol used to access a replicas (i.e. https, root)", type=DSVType())
 @click.option(
     "--all-states",
     help="To select all replicas (including unavailable ones).\
@@ -71,7 +71,7 @@ def replica_list():
 def list_(
     ctx: click.Context,
     dids: tuple[str, ...],
-    protocols: str,
+    protocols: Optional[tuple[str, ...]],
     all_states: bool,
     pfns: bool,
     domain: Literal['wan', 'lan', 'all'],
