@@ -303,9 +303,7 @@ class TestReplicaCore:
         add_replicas(rse_id=rse_id, files=files1, account=root_account, ignore_availability=True)
         add_replicas(rse_id=rse_id, files=files2, account=root_account, ignore_availability=True)
 
-        now = datetime.utcnow()
-
-        now -= timedelta(microseconds=now.microsecond)
+        now = datetime.utcnow().replace(microsecond=0)
 
         assert get_replica_atime({'scope': files1[0]['scope'], 'name': files1[0]['name'], 'rse_id': rse_id}) is None
         assert get_did_atime(scope=mock_scope, name=files1[0]['name']) is None
@@ -341,6 +339,38 @@ class TestReplicaCore:
         for _ in range(4):
             touch_replica({'scope': file_item['scope'], 'name': file_item['name'], 'rse_id': rse_id})
         assert get_did_access_cnt(scope=mock_scope, name=file_item['name']) == 5
+
+    @pytest.mark.parametrize('tombstone', [None, OBSOLETE])
+    def test_touch_replica_maintains_tombstone(self, rse_factory, mock_scope, root_account, tombstone):
+        """ REPLICA (CORE): Touching a replica with NULL/OBSOLETE tombstone maintains it """
+        _, rse_id = rse_factory.make_mock_rse()
+        filename = did_name_generator('file')
+        bytes_ = 0
+        now = datetime.utcnow().replace(microsecond=0)
+
+        add_replica(rse_id, mock_scope, filename, bytes_, root_account, tombstone=tombstone)
+        replica = get_replica(rse_id, mock_scope, filename)
+        assert replica['tombstone'] == tombstone
+
+        touch_replica({'rse_id': rse_id, 'scope': mock_scope, 'name': filename, 'accessed_at': now})
+        replica = get_replica(rse_id, mock_scope, filename)
+        assert replica['tombstone'] == tombstone
+
+    def test_touch_replica_updates_tombstone(self, rse_factory, mock_scope, root_account):
+        """ REPLICA (CORE): Touching a replica with normal tombstone updates it """
+        _, rse_id = rse_factory.make_mock_rse()
+        filename = did_name_generator('file')
+        bytes_ = 0
+        now = datetime.utcnow().replace(microsecond=0)
+        yesterday = now - timedelta(days=1)
+
+        add_replica(rse_id, mock_scope, filename, bytes_, root_account, tombstone=yesterday)
+        replica = get_replica(rse_id, mock_scope, filename)
+        assert replica['tombstone'] == yesterday
+
+        touch_replica({'rse_id': rse_id, 'scope': mock_scope, 'name': filename, 'accessed_at': now})
+        replica = get_replica(rse_id, mock_scope, filename)
+        assert replica['tombstone'] == now
 
     def test_list_replicas_all_states(self, rse_factory, mock_scope, root_account):
         """ REPLICA (CORE): list file replicas with all_states"""

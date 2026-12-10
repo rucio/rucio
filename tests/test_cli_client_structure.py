@@ -796,8 +796,8 @@ def test_rse_distance(file_config_mock, rse_factory):
 
 
 @with_each_cli_renderer
-def test_rse_limits(rucio_client, file_config_mock):
-    mock_rse = 'MOCK'
+def test_rse_limits(rse_factory, rucio_client, file_config_mock):
+    mock_rse, _ = rse_factory.make_mock_rse()
     limit = "mock_limit"
 
     cmd = f"rucio rse limit set {mock_rse} --limit {limit} 100"
