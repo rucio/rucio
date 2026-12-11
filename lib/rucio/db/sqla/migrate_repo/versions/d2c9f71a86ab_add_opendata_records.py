@@ -95,12 +95,6 @@ def downgrade():
 
     schema = context.get_context().version_table_schema or None
 
-    op.drop_index(
-        'OPENDATA_RECORDS_SC_NM_IDX',
-        table_name='dids_opendata_records',
-        schema=schema,
-    )
-
     op.drop_table(
         'dids_opendata_records',
         schema=schema,

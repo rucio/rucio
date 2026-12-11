@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import json
 import uuid
 
 import sqlalchemy.types as types
@@ -138,6 +139,24 @@ class JSON(TypeDecorator):
             return dialect.type_descriptor(CLOB())
         else:
             return dialect.type_descriptor(String())
+
+
+class OpenDataPortalRecordJSON(JSON):
+    """JSON metadata for OpenData portal records across DB backends."""
+
+    cache_ok = True
+
+    def process_bind_param(self, value, dialect):
+        if value is not None and dialect.name in ('oracle', 'sqlite'):
+            return json.dumps(value)
+        return value
+
+    def process_result_value(self, value, dialect):
+        if value is not None and dialect.name in ('oracle', 'sqlite'):
+            if hasattr(value, 'read'):
+                value = value.read()
+            return json.loads(value)
+        return value
 
 
 class InternalAccountString(TypeDecorator):

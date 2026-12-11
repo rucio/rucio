@@ -55,7 +55,7 @@ from rucio.db.sqla.constants import (
     SubscriptionState,
 )
 from rucio.db.sqla.session import BASE
-from rucio.db.sqla.types import GUID, JSON, BooleanString, InternalAccountString, InternalScopeString
+from rucio.db.sqla.types import GUID, JSON, BooleanString, InternalAccountString, InternalScopeString, OpenDataPortalRecordJSON
 
 if TYPE_CHECKING:
     from sqlalchemy.engine.base import Connection
@@ -545,7 +545,7 @@ class OpenDataPortalRecord(BASE, ModelBase):
     url: Mapped[str] = mapped_column(String(255), nullable=False)
     doi: Mapped[Optional[str]] = mapped_column(String(255))
     record_id: Mapped[Optional[int]] = mapped_column(Integer)
-    meta: Mapped[Optional[dict[str, Any]]] = mapped_column(JSON())
+    meta: Mapped[Optional[dict[str, Any]]] = mapped_column(OpenDataPortalRecordJSON())
 
     __table_args__ = (
         PrimaryKeyConstraint('id', name='DIDS_OPENDATA_RECORDS_PK'),

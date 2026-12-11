@@ -357,6 +357,43 @@ class TestOpenDataPortalRecordsDatabase:
 
         assert remaining_did is None
 
+    def test_portal_record_metadata_json_round_trip(
+            self, registered_opendata_dataset, db_write_session):
+        """Verify JSON metadata serialization across database backends."""
+        did = registered_opendata_dataset()
+        metadata = {
+            'title': 'OpenData test',
+            'published': True,
+            'details': {
+                'formats': ['root', 'https'],
+                'version': 1,
+            },
+            'optional': None,
+        }
+
+        record = models.OpenDataPortalRecord(
+            **did,
+            url=PORTAL_URL,
+            record_id=_record_id(),
+            meta=metadata,
+        )
+        db_write_session.add(record)
+        db_write_session.flush()
+
+        record_uuid = record.id
+
+        # Force a reload from the database instead of the identity map.
+        db_write_session.expire_all()
+
+        stored = db_write_session.execute(
+            select(models.OpenDataPortalRecord).where(
+                models.OpenDataPortalRecord.id == record_uuid
+            )
+        ).scalar_one()
+
+        assert isinstance(stored.meta, dict)
+        assert stored.meta == metadata
+
 
 @pytest.mark.skipif(
     get_session().bind.dialect.name == 'sqlite',
