@@ -16,7 +16,7 @@ import uuid
 from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Any, Optional, Union
 
-from sqlalchemy import BigInteger, Boolean, DateTime, Enum, Float, Integer, SmallInteger, String, Text, UniqueConstraint, event
+from sqlalchemy import BigInteger, Boolean, DateTime, Enum, Float, Integer, SmallInteger, String, Text, UniqueConstraint, event, text
 from sqlalchemy.engine import Engine
 from sqlalchemy.ext.compiler import compiles
 from sqlalchemy.ext.declarative import declared_attr
@@ -555,10 +555,18 @@ class OpenDataPortalRecord(BASE, ModelBase):
             name='OPENDATA_RECORDS_DID_FK',
         ),
         UniqueConstraint('doi', name='OPENDATA_RECORDS_DOI_UQ'),
+        # Oracle treats partially NULL composite unique keys differently.
+        # Use a function-based index to allow multiple DOI-only records.
         UniqueConstraint(
             'url', 'record_id',
             name='OPENDATA_RECORDS_URL_REC_UQ',
-        ),
+        ).ddl_if(dialect=('postgresql', 'mysql', 'mariadb', 'sqlite')),
+        Index(
+            'OPENDATA_RECORDS_URL_REC_UQ',
+            text('CASE WHEN record_id IS NOT NULL THEN url END'),
+            text('record_id'),
+            unique=True,
+        ).ddl_if(dialect='oracle'),
         CheckConstraint(
             'doi IS NOT NULL OR record_id IS NOT NULL',
             name='OPENDATA_RECORDS_ID_CHK',

@@ -27,10 +27,23 @@ def upgrade():
     """Create the OpenData portal records table."""
 
     schema = context.get_context().version_table_schema or None
+    dialect_name = op.get_bind().dialect.name
+
     parent_table = (
         f'{schema}.dids_opendata'
         if schema else 'dids_opendata'
     )
+
+    # Oracle treats NULL differently in composite unique constraints.
+    # Enforce (url, record_id) uniqueness only for non-NULL record IDs.
+    record_id_unique_constraints = []
+    if dialect_name != 'oracle':
+        record_id_unique_constraints.append(
+            sa.UniqueConstraint(
+                'url', 'record_id',
+                name='OPENDATA_RECORDS_URL_REC_UQ',
+            )
+        )
 
     op.create_table(
         'dids_opendata_records',
@@ -61,10 +74,7 @@ def upgrade():
             'doi',
             name='OPENDATA_RECORDS_DOI_UQ',
         ),
-        sa.UniqueConstraint(
-            'url', 'record_id',
-            name='OPENDATA_RECORDS_URL_REC_UQ',
-        ),
+        *record_id_unique_constraints,
         sa.CheckConstraint(
             'doi IS NOT NULL OR record_id IS NOT NULL',
             name='OPENDATA_RECORDS_ID_CHK',
@@ -88,6 +98,18 @@ def upgrade():
         ['scope', 'name'],
         schema=schema,
     )
+
+    if dialect_name == 'oracle':
+        op.create_index(
+            'OPENDATA_RECORDS_URL_REC_UQ',
+            'dids_opendata_records',
+            [
+                sa.text('CASE WHEN record_id IS NOT NULL THEN url END'),
+                sa.text('record_id'),
+            ],
+            unique=True,
+            schema=schema,
+        )
 
 
 def downgrade():

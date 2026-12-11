@@ -16,7 +16,7 @@ from uuid import uuid4
 
 import pytest
 from sqlalchemy import CheckConstraint, ForeignKeyConstraint, Integer, UniqueConstraint, delete, select
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, OperationalError
 
 from rucio.common.exception import (
     InputValidationError,
@@ -262,11 +262,45 @@ class TestOpenDataPortalRecordsDatabase:
 
         db_write_session.flush()
 
+    def test_multiple_doi_only_records_on_same_portal(
+            self, registered_opendata_dataset, doi_factory, db_write_session):
+        """Multiple DOI-only records may share a portal URL."""
+        did = registered_opendata_dataset()
+
+        db_write_session.add_all([
+            models.OpenDataPortalRecord(
+                **did,
+                url=PORTAL_URL,
+                doi=doi_factory(),
+            ),
+            models.OpenDataPortalRecord(
+                **did,
+                url=PORTAL_URL,
+                doi=doi_factory(),
+            ),
+        ])
+
+        db_write_session.flush()
+
+        records = db_write_session.execute(
+            select(models.OpenDataPortalRecord).where(
+                models.OpenDataPortalRecord.scope == did['scope'],
+                models.OpenDataPortalRecord.name == did['name'],
+            )
+        ).scalars().all()
+
+        assert len(records) == 2
+        assert all(record.record_id is None for record in records)
+        assert len({record.doi for record in records}) == 2
+
     def test_missing_identifiers_rejected(
             self, registered_opendata_dataset, db_write_session):
         did = registered_opendata_dataset()
 
-        with pytest.raises(IntegrityError):
+        with pytest.raises(
+            (IntegrityError, OperationalError),
+            match='OPENDATA_RECORDS_ID_CHK',
+        ):
             with db_write_session.begin_nested():
                 db_write_session.add(
                     models.OpenDataPortalRecord(
