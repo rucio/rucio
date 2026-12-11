@@ -41,28 +41,24 @@ def _record_id():
 
 @pytest.fixture
 def registered_opendata_dataset(did_factory, db_write_session):
-    """Create OpenData datasets and clean up their portal records before DID teardown."""
-    datasets = []
+    """
+    Create temporary OpenData datasets for portal record tests.
 
+    All changes made through the shared database session are rolled
+    back after each test, including OpenData registrations and portal
+    records, even if the test fails.
+
+    Tests using this fixture must not commit the shared session.
+    """
     def create_dataset():
         did = did_factory.make_dataset(session=db_write_session)
         opendata.add_opendata_did(**did, session=db_write_session)
-        db_write_session.commit()
-        datasets.append(did)
         return did
 
-    yield create_dataset
-
-    # Remove child records before the DID factory cleans up its datasets.
-    db_write_session.rollback()
-    for did in datasets:
-        db_write_session.execute(
-            delete(models.OpenDataPortalRecord).where(
-                models.OpenDataPortalRecord.scope == did['scope'],
-                models.OpenDataPortalRecord.name == did['name'],
-            )
-        )
-    db_write_session.commit()
+    try:
+        yield create_dataset
+    finally:
+        db_write_session.rollback()
 
 
 def test_opendata_portal_records_schema():
