@@ -528,6 +528,54 @@ class OpenDataRecord(BASE, ModelBase):
     )
 
 
+class OpenDataPortalRecord(BASE, ModelBase):
+    """External Open Data portal record associated with a dataset DID."""
+
+    __tablename__ = 'dids_opendata_records'
+
+    id: Mapped[str] = mapped_column(
+        GUID(), default=utils.generate_uuid
+    )
+    scope: Mapped[InternalScope] = mapped_column(
+        InternalScopeString(common_schema.get_schema_value('SCOPE_LENGTH'))
+    )
+    name: Mapped[str] = mapped_column(
+        String(common_schema.get_schema_value('NAME_LENGTH'))
+    )
+    url: Mapped[str] = mapped_column(String(255), nullable=False)
+    doi: Mapped[Optional[str]] = mapped_column(String(255))
+    record_id: Mapped[Optional[int]] = mapped_column(Integer)
+    meta: Mapped[Optional[dict[str, Any]]] = mapped_column(JSON())
+
+    __table_args__ = (
+        PrimaryKeyConstraint('id', name='DIDS_OPENDATA_RECORDS_PK'),
+        ForeignKeyConstraint(
+            ['scope', 'name'],
+            ['dids_opendata.scope', 'dids_opendata.name'],
+            name='OPENDATA_RECORDS_DID_FK',
+        ),
+        UniqueConstraint('doi', name='OPENDATA_RECORDS_DOI_UQ'),
+        UniqueConstraint(
+            'url', 'record_id',
+            name='OPENDATA_RECORDS_URL_REC_UQ',
+        ),
+        CheckConstraint(
+            'doi IS NOT NULL OR record_id IS NOT NULL',
+            name='OPENDATA_RECORDS_ID_CHK',
+        ),
+        CheckConstraint(
+            'CREATED_AT IS NOT NULL',
+            name='OPENDATA_RECORDS_CREATED_NN',
+        ),
+        CheckConstraint(
+            'UPDATED_AT IS NOT NULL',
+            name='OPENDATA_RECORDS_UPDATED_NN',
+        ),
+        Index('OPENDATA_RECORDS_SC_NM_IDX', 'scope', 'name'),
+        {'mysql_engine': 'InnoDB'},
+    )
+
+
 class OpenDataMeta(BASE, ModelBase):
     """Mapping between OpenData DIDs and DOIs"""
     __tablename__ = 'dids_opendata_meta'
