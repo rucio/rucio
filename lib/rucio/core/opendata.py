@@ -15,9 +15,10 @@
 import json
 import logging
 import time
-from re import match, search
+from re import fullmatch, match, search
 from typing import TYPE_CHECKING, Any, Optional, Union, cast
 from urllib.parse import urlparse
+from uuid import UUID
 
 import requests
 from dogpile.cache.api import NoValue
@@ -57,6 +58,12 @@ EOS_PROBE_NEGATIVE_REGION = MemcacheRegion(expiration_time=300)
 # expiration time of the file listing cache (REGION above) so that download
 # URLs served from the cache always carry a still-valid token.
 DEFAULT_EOS_TOKEN_LIFETIME_SECONDS = 4 * 3600
+
+# Sentinel to distinguish omitted fields from explicit None values during updates.
+_PORTAL_RECORD_UNSET = object()
+
+# Maximum value supported by the 32-bit INTEGER record_id database column.
+_MAX_PORTAL_RECORD_ID = 2_147_483_647
 
 
 def is_valid_opendata_did_state(state: str) -> bool:
@@ -1363,3 +1370,599 @@ def update_opendata_record_id(
         raise exception.InputValidationError(f"Invalid data: {error}")
 
     return {"scope": scope, "name": name, "record_id_new": record_id, "record_id_old": record_id_before}
+
+
+def _validate_opendata_portal_record(
+        *,
+        url: str,
+        doi: Optional[str],
+        record_id: Optional[int],
+        meta: Optional[dict],
+) -> dict[str, Any]:
+    """
+    Validate and normalize the fields of an external OpenData portal record.
+
+    Parameters:
+        url: URL of the external OpenData portal.
+        doi: DOI associated with the external record, if available.
+        record_id: Numeric identifier of the record within the external portal.
+        meta: Optional JSON metadata associated with the external record.
+
+    Returns:
+        A dictionary containing the validated and normalized record fields.
+
+    Raises:
+        InputValidationError: If the URL, DOI, RecordID or metadata is invalid,
+            or if both DOI and RecordID are missing.
+    """
+    if not isinstance(url, str) or not url or len(url) > 255:
+        raise exception.InputValidationError(
+            'Portal URL must be a non-empty string of at most 255 characters.'
+        )
+
+    if any(character.isspace() for character in url):
+        raise exception.InputValidationError(
+            'Portal URL must not contain whitespace.'
+        )
+
+    try:
+        parsed = urlparse(url)
+        hostname = parsed.hostname
+        _ = parsed.port
+    except ValueError as error:
+        raise exception.InputValidationError(
+            f'Invalid portal URL: {error}'
+        ) from error
+
+    if parsed.scheme not in ('http', 'https') or not parsed.netloc or not hostname:
+        raise exception.InputValidationError(
+            'Portal URL must be an absolute HTTP(S) URL.'
+        )
+
+    if (
+            parsed.username is not None
+            or parsed.password is not None
+            or parsed.query
+            or parsed.fragment
+    ):
+        raise exception.InputValidationError(
+            'Portal URL must not contain credentials, a query, or a fragment.'
+        )
+
+    url = url.rstrip('/')
+
+    if doi is not None:
+        if (
+                not isinstance(doi, str)
+                or len(doi) > 255
+                or not fullmatch(r'10\.\d{4,9}/[-._;()/:A-Za-z0-9]+', doi)
+        ):
+            raise exception.InputValidationError('Invalid DOI format.')
+
+    if record_id is not None:
+        if (
+                type(record_id) is not int
+                or not 0 <= record_id <= _MAX_PORTAL_RECORD_ID
+        ):
+            raise exception.InputValidationError(
+                'Record ID must be a non-negative 32-bit integer.'
+            )
+
+    if doi is None and record_id is None:
+        raise exception.InputValidationError(
+            'At least one of DOI or Record ID is required.'
+        )
+
+    if meta is not None:
+        if not isinstance(meta, dict):
+            raise exception.InputValidationError(
+                'Record metadata must be a JSON object.'
+            )
+
+        try:
+            json.dumps(meta, allow_nan=False)
+        except (TypeError, ValueError, OverflowError) as error:
+            raise exception.InputValidationError(
+                f'Invalid record metadata: {error}'
+            ) from error
+
+    return {
+        'url': url,
+        'doi': doi,
+        'record_id': record_id,
+        'meta': meta,
+    }
+
+
+def _opendata_portal_record_as_dict(
+        record: models.OpenDataPortalRecord,
+) -> dict[str, Any]:
+    """
+    Convert an OpenData portal record database object into a dictionary.
+
+    Parameters:
+        record: SQLAlchemy OpenDataPortalRecord instance to convert.
+
+    Returns:
+        A dictionary containing the record UUID, portal URL, DOI,
+        RecordID and metadata.
+    """
+    return {
+        'id': str(record.id),
+        'url': record.url,
+        'doi': record.doi,
+        'record_id': record.record_id,
+        'meta': record.meta,
+    }
+
+
+def _check_opendata_portal_record_uniqueness(
+        *,
+        url: str,
+        doi: Optional[str],
+        record_id: Optional[int],
+        session: 'Session',
+        exclude_id: Optional[str] = None,
+) -> None:
+    """
+    Check whether a DOI or a portal-specific RecordID already exists.
+
+    The check is performed before inserting or updating a record.
+    Database uniqueness constraints remain responsible for handling
+    concurrent operations.
+
+    Parameters:
+        url: URL identifying the external OpenData portal.
+        doi: DOI to check for global uniqueness.
+        record_id: RecordID to check for uniqueness within the portal.
+        session: SQLAlchemy session to use for the operation.
+        exclude_id: Optional UUID of the record to exclude when updating.
+
+    Returns:
+        None.
+
+    Raises:
+        OpenDataDuplicateDOI: If the DOI is already associated with another record.
+        OpenDataDuplicateRecordID: If the RecordID already exists for the portal.
+    """
+    if doi is not None:
+        stmt = select(models.OpenDataPortalRecord.id).where(
+            models.OpenDataPortalRecord.doi == doi
+        )
+
+        if exclude_id is not None:
+            stmt = stmt.where(
+                models.OpenDataPortalRecord.id != exclude_id
+            )
+
+        if session.execute(stmt).first() is not None:
+            raise exception.OpenDataDuplicateDOI(doi=doi)
+
+    if record_id is not None:
+        stmt = select(models.OpenDataPortalRecord.id).where(
+            models.OpenDataPortalRecord.url == url,
+            models.OpenDataPortalRecord.record_id == record_id,
+        )
+
+        if exclude_id is not None:
+            stmt = stmt.where(
+                models.OpenDataPortalRecord.id != exclude_id
+            )
+
+        if session.execute(stmt).first() is not None:
+            raise exception.OpenDataDuplicateRecordID(
+                record_id=record_id
+            )
+
+
+def _raise_opendata_portal_record_integrity_error(
+        error: IntegrityError,
+        *,
+        doi: Optional[str],
+        record_id: Optional[int],
+) -> None:
+    """
+    Translate known portal record uniqueness violations into Rucio exceptions.
+
+    Parameters:
+        error: SQLAlchemy integrity error raised by the database.
+        doi: DOI involved in the failed database operation.
+        record_id: RecordID involved in the failed database operation.
+
+    Returns:
+        None. This function always raises an exception.
+
+    Raises:
+        OpenDataDuplicateDOI: If the DOI uniqueness constraint was violated.
+        OpenDataDuplicateRecordID: If the portal RecordID uniqueness constraint
+            was violated.
+        IntegrityError: If the database error does not match a known
+            portal record uniqueness constraint.
+    """
+    message = str(error).upper()
+
+    if (
+            'OPENDATA_RECORDS_DOI_UQ' in message
+            or 'DIDS_OPENDATA_RECORDS.DOI' in message
+    ):
+        raise exception.OpenDataDuplicateDOI(doi=doi) from error
+
+    if (
+            'OPENDATA_RECORDS_URL_REC_UQ' in message
+            or (
+                'DIDS_OPENDATA_RECORDS.URL' in message
+                and 'DIDS_OPENDATA_RECORDS.RECORD_ID' in message
+            )
+    ):
+        raise exception.OpenDataDuplicateRecordID(
+            record_id=record_id
+        ) from error
+
+    raise error
+
+
+def _get_opendata_portal_record(
+        *,
+        scope: 'InternalScope',
+        name: str,
+        record_uuid: str,
+        session: 'Session',
+        for_update: bool = False,
+) -> models.OpenDataPortalRecord:
+    """
+    Retrieve an external portal record belonging to a specific OpenData DID.
+
+    Parameters:
+        scope: Scope of the OpenData DID.
+        name: Name of the OpenData DID.
+        record_uuid: UUID identifying the external portal record.
+        session: SQLAlchemy session to use for the operation.
+        for_update: Whether to lock the selected record for updating.
+
+    Returns:
+        The SQLAlchemy OpenDataPortalRecord instance.
+
+    Raises:
+        InputValidationError: If the provided record UUID is invalid.
+        OpenDataDataIdentifierNotFound: If the record does not exist or does
+            not belong to the specified OpenData DID.
+    """
+    try:
+        record_uuid = str(UUID(str(record_uuid)))
+    except (ValueError, TypeError, AttributeError) as error:
+        raise exception.InputValidationError(
+            'Invalid portal record UUID.'
+        ) from error
+
+    stmt = select(models.OpenDataPortalRecord).where(
+        models.OpenDataPortalRecord.id == record_uuid,
+        models.OpenDataPortalRecord.scope == scope,
+        models.OpenDataPortalRecord.name == name,
+    )
+
+    if for_update:
+        stmt = stmt.with_for_update()
+
+    record = session.execute(stmt).scalar_one_or_none()
+
+    if record is None:
+        raise exception.OpenDataDataIdentifierNotFound(
+            f'Portal record {record_uuid} not found '
+            f'for OpenData DID {scope}:{name}.'
+        )
+
+    return record
+
+
+def add_opendata_portal_record(
+        *,
+        scope: 'InternalScope',
+        name: str,
+        url: str,
+        doi: Optional[str] = None,
+        record_id: Optional[int] = None,
+        meta: Optional[dict] = None,
+        session: 'Session',
+) -> dict[str, Any]:
+    """
+    Create an external portal record associated with an OpenData dataset.
+
+    An OpenData dataset may have multiple external records, including
+    records from different portals. At least one of DOI or RecordID must
+    be provided. Records can be associated with DRAFT or PUBLIC datasets.
+
+    Parameters:
+        scope: Scope of the OpenData dataset.
+        name: Name of the OpenData dataset.
+        url: URL of the external OpenData portal.
+        doi: Optional DOI associated with the external record.
+        record_id: Optional numeric identifier within the external portal.
+        meta: Optional JSON metadata associated with the record.
+        session: SQLAlchemy session to use for the operation.
+
+    Returns:
+        A dictionary containing the UUID and fields of the created record.
+
+    Raises:
+        InputValidationError: If the record fields are invalid or the
+            OpenData DID is not a dataset.
+        OpenDataDataIdentifierNotFound: If the OpenData DID does not exist.
+        OpenDataDuplicateDOI: If the DOI is already registered.
+        OpenDataDuplicateRecordID: If the RecordID already exists for
+            the specified portal.
+        IntegrityError: If another database integrity constraint is violated.
+    """
+    values = _validate_opendata_portal_record(
+        url=url,
+        doi=doi,
+        record_id=record_id,
+        meta=meta,
+    )
+
+    if not _check_opendata_did_exists(
+            scope=scope, name=name, session=session
+    ):
+        raise exception.OpenDataDataIdentifierNotFound(
+            f'OpenData DID {scope}:{name} not found.'
+        )
+
+    did_type = session.execute(
+        select(models.DataIdentifier.did_type).where(
+            models.DataIdentifier.scope == scope,
+            models.DataIdentifier.name == name,
+        )
+    ).scalar_one_or_none()
+
+    if did_type != DIDType.DATASET:
+        raise exception.InputValidationError(
+            'Portal records can only be associated with datasets.'
+        )
+
+    _check_opendata_portal_record_uniqueness(
+        url=values['url'],
+        doi=values['doi'],
+        record_id=values['record_id'],
+        session=session,
+    )
+
+    record = models.OpenDataPortalRecord(
+        scope=scope,
+        name=name,
+        **values,
+    )
+
+    try:
+        with session.begin_nested():
+            session.add(record)
+            session.flush()
+    except IntegrityError as error:
+        _raise_opendata_portal_record_integrity_error(
+            error,
+            doi=values['doi'],
+            record_id=values['record_id'],
+        )
+
+    return _opendata_portal_record_as_dict(record)
+
+
+def get_opendata_portal_records(
+        *,
+        scope: 'InternalScope',
+        name: str,
+        session: 'Session',
+) -> list[dict[str, Any]]:
+    """
+    Retrieve all external portal records associated with an OpenData DID.
+
+    Records are ordered by portal URL, creation timestamp and UUID.
+
+    Parameters:
+        scope: Scope of the OpenData DID.
+        name: Name of the OpenData DID.
+        session: SQLAlchemy session to use for the operation.
+
+    Returns:
+        A list of dictionaries containing the external portal records.
+        Returns an empty list if the OpenData DID has no associated records.
+
+    Raises:
+        OpenDataDataIdentifierNotFound: If the OpenData DID does not exist.
+    """
+    if not _check_opendata_did_exists(
+            scope=scope, name=name, session=session
+    ):
+        raise exception.OpenDataDataIdentifierNotFound(
+            f'OpenData DID {scope}:{name} not found.'
+        )
+
+    stmt = select(models.OpenDataPortalRecord).where(
+        models.OpenDataPortalRecord.scope == scope,
+        models.OpenDataPortalRecord.name == name,
+    ).order_by(
+        models.OpenDataPortalRecord.url,
+        models.OpenDataPortalRecord.created_at,
+        models.OpenDataPortalRecord.id,
+    )
+
+    records = session.execute(stmt).scalars()
+
+    return [
+        _opendata_portal_record_as_dict(record)
+        for record in records
+    ]
+
+
+def get_opendata_identifiers(
+        *,
+        scope: 'InternalScope',
+        name: str,
+        session: 'Session',
+) -> list[dict[str, Any]]:
+    """
+    Retrieve OpenData identifiers grouped by external portal.
+
+    Each portal is represented by its URL and a list of associated
+    external records. This structure is intended for the OpenData
+    identifiers field returned by the API.
+
+    Parameters:
+        scope: Scope of the OpenData DID.
+        name: Name of the OpenData DID.
+        session: SQLAlchemy session to use for the operation.
+
+    Returns:
+        A list of dictionaries, each containing a portal URL and its
+        associated records. Returns an empty list if no records exist.
+
+    Raises:
+        OpenDataDataIdentifierNotFound: If the OpenData DID does not exist.
+    """
+    grouped: dict[str, list[dict[str, Any]]] = {}
+
+    for record in get_opendata_portal_records(
+            scope=scope, name=name, session=session
+    ):
+        url = record.pop('url')
+        grouped.setdefault(url, []).append(record)
+
+    return [
+        {'url': url, 'records': records}
+        for url, records in grouped.items()
+    ]
+
+
+def update_opendata_portal_record(
+        *,
+        scope: 'InternalScope',
+        name: str,
+        record_uuid: str,
+        url: Any = _PORTAL_RECORD_UNSET,
+        doi: Any = _PORTAL_RECORD_UNSET,
+        record_id: Any = _PORTAL_RECORD_UNSET,
+        meta: Any = _PORTAL_RECORD_UNSET,
+        session: 'Session',
+) -> dict[str, Any]:
+    """
+    Update an external portal record associated with an OpenData DID.
+
+    The record is identified by its UUID, which remains unchanged when
+    its DOI, RecordID, URL or metadata are updated.
+
+    Omitted fields retain their existing values. Explicit None values
+    remove optional fields, provided that at least one of DOI or
+    RecordID remains defined.
+
+    Records can be updated for both DRAFT and PUBLIC OpenData datasets.
+
+    Parameters:
+        scope: Scope of the OpenData DID.
+        name: Name of the OpenData DID.
+        record_uuid: UUID identifying the external portal record.
+        url: Optional new URL of the external portal.
+        doi: Optional new DOI. None explicitly removes the existing DOI.
+        record_id: Optional new RecordID. None removes the existing RecordID.
+        meta: Optional new metadata. None removes the existing metadata.
+        session: SQLAlchemy session to use for the operation.
+
+    Returns:
+        A dictionary containing the UUID and updated record fields.
+
+    Raises:
+        InputValidationError: If no fields are provided, the UUID is invalid,
+            or the updated record fields do not satisfy validation rules.
+        OpenDataDataIdentifierNotFound: If the record does not exist or
+            does not belong to the specified OpenData DID.
+        OpenDataDuplicateDOI: If the updated DOI is already registered.
+        OpenDataDuplicateRecordID: If the updated RecordID already exists
+            for the specified portal.
+        IntegrityError: If another database integrity constraint is violated.
+    """
+    if all(
+            value is _PORTAL_RECORD_UNSET
+            for value in (url, doi, record_id, meta)
+    ):
+        raise exception.InputValidationError(
+            'At least one portal record field must be provided.'
+        )
+
+    record = _get_opendata_portal_record(
+        scope=scope,
+        name=name,
+        record_uuid=record_uuid,
+        session=session,
+        for_update=True,
+    )
+
+    values = _validate_opendata_portal_record(
+        url=record.url if url is _PORTAL_RECORD_UNSET else url,
+        doi=record.doi if doi is _PORTAL_RECORD_UNSET else doi,
+        record_id=(
+            record.record_id
+            if record_id is _PORTAL_RECORD_UNSET
+            else record_id
+        ),
+        meta=record.meta if meta is _PORTAL_RECORD_UNSET else meta,
+    )
+
+    _check_opendata_portal_record_uniqueness(
+        url=values['url'],
+        doi=values['doi'],
+        record_id=values['record_id'],
+        exclude_id=str(record.id),
+        session=session,
+    )
+
+    try:
+        with session.begin_nested():
+            for key, value in values.items():
+                setattr(record, key, value)
+            session.flush()
+    except IntegrityError as error:
+        _raise_opendata_portal_record_integrity_error(
+            error,
+            doi=values['doi'],
+            record_id=values['record_id'],
+        )
+
+    return _opendata_portal_record_as_dict(record)
+
+
+def delete_opendata_portal_record(
+        *,
+        scope: 'InternalScope',
+        name: str,
+        record_uuid: str,
+        session: 'Session',
+) -> None:
+    """
+    Delete an external portal record associated with an OpenData DID.
+
+    Only the specified external record is removed. The OpenData DID
+    and its other external records remain unchanged.
+
+    Records can be deleted from both DRAFT and PUBLIC OpenData datasets.
+
+    Parameters:
+        scope: Scope of the OpenData DID.
+        name: Name of the OpenData DID.
+        record_uuid: UUID identifying the external portal record to delete.
+        session: SQLAlchemy session to use for the operation.
+
+    Returns:
+        None.
+
+    Raises:
+        InputValidationError: If the provided record UUID is invalid.
+        OpenDataDataIdentifierNotFound: If the record does not exist or
+            does not belong to the specified OpenData DID.
+    """
+    record = _get_opendata_portal_record(
+        scope=scope,
+        name=name,
+        record_uuid=record_uuid,
+        session=session,
+        for_update=True,
+    )
+
+    session.delete(record)
+    session.flush()
