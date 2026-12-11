@@ -1126,6 +1126,39 @@ def test_cancel_rule(rse_factory, did_factory, root_account):
     assert fts_response[request['external_id']][request['id']].job_response['job_state'] == 'CANCELED'
 
 
+@pytest.mark.noparallel(groups=[NoParallelGroups.FINISHER])
+@pytest.mark.parametrize("change_expression", [True, False])
+def test_finisher_does_not_reschedule_when_source_replica_expression_changes(rse_factory, did_factory, root_account, change_expression):
+    """
+    The Finisher must not reschedule a failed request whose rule's source_replica_expression changed. The lock must be left STUCK for the Repairer. Unchanged rules are rescheduled as before.
+    """
+    src_rse_1, _ = rse_factory.make_rse(scheme="mock", protocol_impl="rucio.rse.protocols.posix.Default")
+    src_rse_2, _ = rse_factory.make_rse(scheme="mock", protocol_impl="rucio.rse.protocols.posix.Default")
+    dst_rse, dst_rse_id = rse_factory.make_rse(scheme="mock", protocol_impl="rucio.rse.protocols.posix.Default")
+
+    did = did_factory.upload_test_file(src_rse_1)
+
+    [rule_id] = rule_core.add_rule(dids=[did], account=root_account, copies=1, rse_expression=dst_rse, grouping='ALL', weight=None, lifetime=None, locked=False, subscription_id=None, source_replica_expression=src_rse_1)
+
+    request = request_core.get_request_by_did(rse_id=dst_rse_id, **did)
+    __update_request(request_id=request['id'], state=RequestState.FAILED)
+
+    if change_expression:
+        rule_core.update_rule(rule_id=rule_id, options={'source_replica_expression': src_rse_2})
+
+    finisher(once=True, partition_wait_time=0)
+
+    if change_expression:
+        with pytest.raises(RequestNotFound):
+            request_core.get_request_by_did(rse_id=dst_rse_id, **did)
+
+        replica_locks = lock_core.get_replica_locks_for_rule_id(rule_id=rule_id)
+        assert replica_locks[0]['state'] == LockState.STUCK
+    else:
+        request = request_core.get_request_by_did(rse_id=dst_rse_id, **did)
+        assert request['state'] == RequestState.QUEUED
+
+
 class FTSWrapper(FTS3Transfertool):
     """
     Used to alter the JSON exchange with FTS.
