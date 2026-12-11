@@ -818,8 +818,13 @@ def delete_opendata_did(
         raise exception.OpenDataInvalidState(
             f"OpenData entry '{scope}:{name}' not in a valid state for deletion. State: {result['state']}, expected: {OpenDataDIDState.DRAFT}")
 
-    # Explicitly remove dependent entries before deleting the OpenData DID.
-    for model in (models.OpenDataDOI, models.OpenDataRecord, models.OpenDataMeta):
+    # Explicitly remove dependent records before deleting the OpenData DID.
+    for model in (
+        models.OpenDataPortalRecord,
+        models.OpenDataDOI,
+        models.OpenDataRecord,
+        models.OpenDataMeta,
+    ):
         stmt = delete(
             model
         ).where(

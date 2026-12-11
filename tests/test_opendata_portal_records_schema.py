@@ -272,3 +272,37 @@ class TestOpenDataPortalRecordsDatabase:
                 models.OpenDataDid.name == did['name'],
             )
         ).scalar_one() == did['name']
+
+    def test_delete_opendata_did_with_portal_records(
+            self, registered_opendata_dataset, db_write_session):
+        """Deleting a DRAFT OpenData DID removes its portal records."""
+        did = registered_opendata_dataset()
+
+        db_write_session.add(
+            models.OpenDataPortalRecord(
+                **did,
+                url=PORTAL_URL,
+                record_id=_record_id(),
+            )
+        )
+        db_write_session.flush()
+
+        opendata.delete_opendata_did(**did, session=db_write_session)
+
+        remaining_records = db_write_session.execute(
+            select(models.OpenDataPortalRecord.id).where(
+                models.OpenDataPortalRecord.scope == did['scope'],
+                models.OpenDataPortalRecord.name == did['name'],
+            )
+        ).all()
+
+        assert remaining_records == []
+
+        remaining_did = db_write_session.execute(
+            select(models.OpenDataDid).where(
+                models.OpenDataDid.scope == did['scope'],
+                models.OpenDataDid.name == did['name'],
+            )
+        ).scalar_one_or_none()
+
+        assert remaining_did is None
