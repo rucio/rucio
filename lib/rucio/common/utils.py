@@ -1726,7 +1726,6 @@ def wlcg_token_discovery() -> Optional[str]:
 
     :returns: The discovered token (string), or None if no valid token is found.
     """
-    user_id = os.geteuid()
     token = None
 
     # 1. Check BEARER_TOKEN environment variable
@@ -1748,6 +1747,11 @@ def wlcg_token_discovery() -> Optional[str]:
             pass
         except Exception:
             return None
+
+    geteuid = getattr(os, 'geteuid', None)
+    if geteuid is None:
+        return None
+    user_id = geteuid()
 
     # 3. Check $XDG_RUNTIME_DIR/bt_u$ID
     xdg_runtime_dir = os.environ.get('XDG_RUNTIME_DIR')
