@@ -12,6 +12,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import logging
+import os
+import subprocess  # noqa: S404 -- subprocess used for external commands
+import sys
 from datetime import datetime, timedelta
 
 import pytest
@@ -324,3 +328,33 @@ class TestRucioClients:
 
         # rule
         assert list(client.list_replication_rules()) is not None
+
+
+def test_baseclient_import_and_x509_proxy_without_geteuid(monkeypatch, tmp_path):
+    """Client import and x509_proxy handling work when os.geteuid is absent (e.g. Windows)."""
+    subprocess.check_call(
+        [sys.executable, '-c', 'import os; del os.geteuid; from rucio.client import Client'],
+        env={**os.environ, 'RUCIO_CLIENT_MODE': '1'},
+    )
+
+    from rucio.client import baseclient
+    from rucio.client.baseclient import BaseClient
+
+    assert not hasattr(baseclient, 'geteuid')
+    monkeypatch.delattr(os, 'geteuid', raising=False)
+    monkeypatch.delenv('RUCIO_CLIENT_PROXY', raising=False)
+    monkeypatch.delenv('X509_USER_PROXY', raising=False)
+    monkeypatch.setattr(baseclient, 'config_has_section', lambda section: False)
+
+    client = BaseClient.__new__(BaseClient)
+    client.auth_type = 'x509_proxy'
+    client.logger = logging.getLogger('test_clients')
+
+    with pytest.raises(MissingClientParameter):
+        client._get_creds({})
+
+    proxy_file = tmp_path / 'x509_proxy'
+    proxy_file.write_text('proxy-data', encoding='utf-8')
+    monkeypatch.setenv('RUCIO_CLIENT_PROXY', str(proxy_file))
+    creds = client._get_creds({})
+    assert creds['client_proxy'] == str(proxy_file)
