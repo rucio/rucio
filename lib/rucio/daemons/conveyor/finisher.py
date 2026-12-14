@@ -22,7 +22,7 @@ import logging
 import os
 import re
 import threading
-from typing import TYPE_CHECKING, Any, Literal, Optional
+from typing import TYPE_CHECKING, Any, Literal, Optional, Union
 from urllib.parse import urlparse
 
 from dogpile.cache.api import NoValue
@@ -140,10 +140,7 @@ def _handle_requests(
         logger(logging.DEBUG, 'Finish to update %s finished requests in %s seconds', len(reqs), total_stopwatch.elapsed)
 
     except (DatabaseException, DatabaseError) as error:
-        if (re.match(ORACLE_RESOURCE_BUSY_REGEX, error.args[0])
-                or re.match(ORACLE_DEADLOCK_DETECTED_REGEX, error.args[0])
-                or re.match(PSQL_PSYCOPG_LOCK_NOT_AVAILABLE_REGEX, str(error.args[0]))
-                or MYSQL_LOCK_WAIT_TIMEOUT_EXCEEDED in error.args[0]):
+        if __is_lock_error(error):
             logger(logging.WARNING, 'Lock detected when handling request - skipping: %s', str(error))
         else:
             raise
@@ -424,20 +421,14 @@ def __handle_terminated_replicas(
                     try:
                         __update_replica(replica, logger=logger)
                     except (DatabaseException, DatabaseError) as error:
-                        if (re.match(ORACLE_RESOURCE_BUSY_REGEX, error.args[0])
-                                or re.match(ORACLE_DEADLOCK_DETECTED_REGEX, error.args[0])
-                                or re.match(PSQL_PSYCOPG_LOCK_NOT_AVAILABLE_REGEX, str(error.args[0]))
-                                or MYSQL_LOCK_WAIT_TIMEOUT_EXCEEDED in error.args[0]):
+                        if (__is_lock_error(error)):
                             logger(logging.WARNING, "Locks detected when handling replica %s:%s at RSE %s", replica['scope'], replica['name'], replica['rse_id'])
                         else:
                             logger(logging.ERROR, "Could not finish handling replicas %s:%s at RSE %s", replica['scope'], replica['name'], replica['rse_id'], exc_info=True)
                     except Exception as error:
                         logger(logging.ERROR, "Something unexpected happened when updating replica state for transfer %s:%s at %s (%s)", replica['scope'], replica['name'], replica['rse_id'], str(error))
             except (DatabaseException, DatabaseError) as error:
-                if (re.match(ORACLE_RESOURCE_BUSY_REGEX, error.args[0])
-                        or re.match(ORACLE_DEADLOCK_DETECTED_REGEX, error.args[0])
-                        or re.match(PSQL_PSYCOPG_LOCK_NOT_AVAILABLE_REGEX, str(error.args[0]))
-                        or MYSQL_LOCK_WAIT_TIMEOUT_EXCEEDED in error.args[0]):
+                if __is_lock_error(error):
                     logger(logging.WARNING, "Locks detected when handling replicas on %s rule %s, update updated time.", req_type, rule_id)
                     try:
                         request_core.touch_requests_by_rule(rule_id)
@@ -447,6 +438,14 @@ def __handle_terminated_replicas(
                     logger(logging.ERROR, "Could not finish handling replicas on %s rule %s", req_type, rule_id, exc_info=True)
             except Exception:
                 logger(logging.ERROR, "Something unexpected happened when handling replicas on %s rule %s", req_type, rule_id, exc_info=True)
+
+
+def __is_lock_error(error: Union[DatabaseException, DatabaseError]) -> bool:
+    msg = str(error.args[0])
+    return bool(re.match(ORACLE_RESOURCE_BUSY_REGEX, msg)
+                or re.match(ORACLE_DEADLOCK_DETECTED_REGEX, msg)
+                or re.match(PSQL_PSYCOPG_LOCK_NOT_AVAILABLE_REGEX, msg)
+                or MYSQL_LOCK_WAIT_TIMEOUT_EXCEEDED in msg)
 
 
 @transactional_session
