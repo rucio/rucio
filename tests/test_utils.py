@@ -23,7 +23,7 @@ import pytest
 from rucio.common.bittorrent import bittorrent_v2_merkle_sha256
 from rucio.common.exception import InvalidType
 from rucio.common.logging import formatted_logger
-from rucio.common.utils import Availability, clone_function, parse_did_filter_from_string, retrying
+from rucio.common.utils import Availability, clone_function, parse_did_filter_from_string, retrying, wlcg_token_discovery
 
 
 class TestUtils:
@@ -276,3 +276,22 @@ def test_clone_function_metadata_copied():
     # attribute that points back to the *original* function. That is great for decorators,
     # but since clone_function aims to build a true *copy*, it deletes __wrapped__.
     assert not hasattr(clone_ft, "__wrapped__"), "clone must not keep __wrapped__"
+
+
+def test_wlcg_token_discovery_without_geteuid(monkeypatch, tmp_path):
+    """wlcg_token_discovery works on platforms without os.geteuid (e.g. Windows)."""
+    monkeypatch.delattr(os, "geteuid", raising=False)
+    monkeypatch.delenv("BEARER_TOKEN", raising=False)
+    monkeypatch.delenv("BEARER_TOKEN_FILE", raising=False)
+    monkeypatch.delenv("XDG_RUNTIME_DIR", raising=False)
+
+    assert wlcg_token_discovery() is None
+
+    monkeypatch.setenv("BEARER_TOKEN", "env-token\n")
+    assert wlcg_token_discovery() == "env-token"
+    monkeypatch.delenv("BEARER_TOKEN", raising=False)
+
+    token_file = tmp_path / "token"
+    token_file.write_text("file-token\n", encoding="utf-8")
+    monkeypatch.setenv("BEARER_TOKEN_FILE", str(token_file))
+    assert wlcg_token_discovery() == "file-token"
