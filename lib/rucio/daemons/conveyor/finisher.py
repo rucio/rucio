@@ -15,14 +15,14 @@
 """
 Conveyor finisher is a daemon to update replicas and rules based on requests.
 """
-
 import datetime
 import functools
 import logging
 import os
 import re
 import threading
-from typing import TYPE_CHECKING, Any, Literal, Optional
+from collections import defaultdict
+from typing import TYPE_CHECKING, Any, Optional, Union
 from urllib.parse import urlparse
 
 from dogpile.cache.api import NoValue
@@ -38,6 +38,7 @@ from rucio.common.types import InternalAccount, LoggerFunction, RequestDict
 from rucio.common.utils import chunks
 from rucio.core import replica as replica_core
 from rucio.core import request as request_core
+from rucio.core import rule as rule_core
 from rucio.core.monitor import MetricManager
 from rucio.core.rse import list_rses
 from rucio.core.topology import ExpiringObjectCache, Topology
@@ -123,30 +124,25 @@ def _handle_requests(
     if not reqs:
         return
 
-    try:
-        logger(logging.DEBUG, 'Updating %i requests', len(reqs))
+    logger(logging.DEBUG, 'Updating %i requests', len(reqs))
 
-        total_stopwatch = Stopwatch()
+    total_stopwatch = Stopwatch()
 
-        for chunk in chunks(reqs, bulk):
-            try:
-                stopwatch = Stopwatch()
-                _finish_requests(topology, chunk, suspicious_patterns, retry_protocol_mismatches, logger=logger)
-                METRICS.timer('handle_requests_time').observe(stopwatch.elapsed / (len(chunk) or 1))
-                METRICS.counter('handle_requests').inc(len(chunk))
-            except Exception as error:
-                logger(logging.WARNING, '%s', str(error))
+    for chunk in chunks(reqs, bulk):
+        try:
+            stopwatch = Stopwatch()
+            _finish_requests(topology, chunk, suspicious_patterns, retry_protocol_mismatches, logger=logger)
+            METRICS.timer('handle_requests_time').observe(stopwatch.elapsed / (len(chunk) or 1))
+            METRICS.counter('handle_requests').inc(len(chunk))
+        except (DatabaseException, DatabaseError) as error:
+            if __is_lock_error(error):
+                logger(logging.WARNING, "Lock detected when handling request - skipping: %s", str(error))
+            else:
+                raise
+        except Exception as error:
+            logger(logging.WARNING, "%s", str(error))
 
-        logger(logging.DEBUG, 'Finish to update %s finished requests in %s seconds', len(reqs), total_stopwatch.elapsed)
-
-    except (DatabaseException, DatabaseError) as error:
-        if (re.match(ORACLE_RESOURCE_BUSY_REGEX, error.args[0])
-                or re.match(ORACLE_DEADLOCK_DETECTED_REGEX, error.args[0])
-                or re.match(PSQL_PSYCOPG_LOCK_NOT_AVAILABLE_REGEX, str(error.args[0]))
-                or MYSQL_LOCK_WAIT_TIMEOUT_EXCEEDED in error.args[0]):
-            logger(logging.WARNING, 'Lock detected when handling request - skipping: %s', str(error))
-        else:
-            raise
+    logger(logging.DEBUG, 'Finish to update %s finished requests in %s seconds', len(reqs), total_stopwatch.elapsed)
 
 
 def finisher(
@@ -261,30 +257,34 @@ def _finish_requests(
     :param retry_protocol_mismatches:    Boolean to retry the transfer in case of protocol mismatch.
     """
 
-    failed_during_submission = [RequestState.SUBMITTING, RequestState.SUBMISSION_FAILED, RequestState.LOST]
-    failed_no_submission_attempts = [RequestState.NO_SOURCES, RequestState.ONLY_TAPE_SOURCES, RequestState.MISMATCH_SCHEME]
+    failed_states = {RequestState.SUBMITTING, RequestState.SUBMISSION_FAILED, RequestState.LOST, RequestState.NO_SOURCES, RequestState.ONLY_TAPE_SOURCES, RequestState.MISMATCH_SCHEME, RequestState.FAILED}
     undeterministic_rses = __get_undeterministic_rses(logger=logger)
     protocol_factory = ProtocolFactory()
-    replicas = {}
+    replicas: dict[RequestType, dict[str, list[dict[str, Any]]]] = defaultdict(lambda: defaultdict(list))
+    rule_ids = {req['rule_id'] for req in reqs if req['state'] in failed_states and req['rule_id']}
+    source_replica_expressions = rule_core.get_source_replica_expressions(rule_ids) if rule_ids else {}
     for req in reqs:
         try:
-            replica = {'scope': req['scope'], 'name': req['name'], 'rse_id': req['dest_rse_id'], 'bytes': req['bytes'], 'adler32': req['adler32'], 'request_id': req['request_id']}
+            req_state = req['state']
+            request_type = req['request_type']
+            rule_id = req['rule_id']
+            replica = {
+                "scope": req["scope"],
+                "name": req["name"],
+                "rse_id": req["dest_rse_id"],
+                "bytes": req["bytes"],
+                "adler32": req["adler32"],
+                "request_id": req["request_id"],
+                "pfn": req["dest_url"],
+                "request_type": request_type,
+                "error_message": None,
+            }
 
-            replica['pfn'] = req['dest_url']
-            replica['request_type'] = req['request_type']
-            replica['error_message'] = None
-
-            if req['request_type'] not in replicas:
-                replicas[req['request_type']] = {}
-            if req['rule_id'] not in replicas[req['request_type']]:
-                replicas[req['request_type']][req['rule_id']] = []
-
-            if req['state'] == RequestState.DONE:
+            if req_state == RequestState.DONE:
                 replica['state'] = ReplicaState.AVAILABLE
-                replica['archived'] = False
 
                 # for TAPE, replica path is needed
-                if req['request_type'] in (RequestType.TRANSFER, RequestType.STAGEIN) and req['dest_rse_id'] in undeterministic_rses:
+                if request_type in (RequestType.TRANSFER, RequestType.STAGEIN) and req['dest_rse_id'] in undeterministic_rses:
                     dst_rse = topology[req['dest_rse_id']].ensure_loaded(load_info=True)
                     pfn = req['dest_url']
                     scheme = urlparse(pfn).scheme
@@ -293,48 +293,35 @@ def _finish_requests(
                     replica['path'] = os.path.join(path, os.path.basename(pfn))
 
                 # replica should not be added to replicas until all info are filled
-                replicas[req['request_type']][req['rule_id']].append(replica)
+                replicas[request_type][rule_id].append(replica)
 
             # Standard failure from the transfer tool
-            elif req['state'] == RequestState.FAILED:
-                __check_suspicious_files(req, suspicious_patterns, logger=logger)
+            elif req_state in failed_states:
+                if req_state == RequestState.FAILED:
+                    __check_suspicious_files(req, suspicious_patterns, logger=logger)
                 try:
-                    if request_core.should_retry_request(req, retry_protocol_mismatches):
-                        new_req = request_core.requeue_and_archive(req, source_ranking_update=True, retry_protocol_mismatches=retry_protocol_mismatches, logger=logger)
+                    # The rule's source_replica_expression changed since the request was queued, don't requeue with the old one, leave the lock stuck for the Repairer.
+                    source_replica_expression_changed = rule_id in source_replica_expressions and req['attributes'].get('source_replica_expression') != source_replica_expressions[rule_id]
+                    if not source_replica_expression_changed and request_core.should_retry_request(req, retry_protocol_mismatches):
+                        is_transfer_failure = req_state == RequestState.FAILED
+                        new_req = request_core.requeue_and_archive(req, source_ranking_update=is_transfer_failure, retry_protocol_mismatches=retry_protocol_mismatches, logger=logger)
                         # should_retry_request and requeue_and_archive are not in one session,
                         # another process can requeue_and_archive and this one will return None.
-                        logger(logging.WARNING, 'REQUEUED DID %s:%s REQUEST %s AS %s TRY %s' % (req['scope'],
+                        logger(logging.WARNING, 'REQUEUED %sDID %s:%s REQUEST %s AS %s TRY %s' % ('' if is_transfer_failure else 'SUBMITTING ',
+                                                                                                req['scope'],
                                                                                                 req['name'],
                                                                                                 req['request_id'],
                                                                                                 new_req['request_id'],
                                                                                                 new_req['retry_count']))
                     else:
                         # No new_req is return if should_retry_request returns False
-                        logger(logging.WARNING, 'EXCEEDED SUBMITTING DID %s:%s REQUEST %s in state %s', req['scope'], req['name'], req['request_id'], req['state'])
+                        if source_replica_expression_changed:
+                            logger(logging.WARNING, 'NOT REQUEUING DID %s:%s REQUEST %s in state %s: source_replica_expression of rule %s changed', req['scope'], req['name'], req['request_id'], req_state, rule_id)
+                        else:
+                            logger(logging.WARNING, 'EXCEEDED SUBMITTING DID %s:%s REQUEST %s in state %s', req['scope'], req['name'], req['request_id'], req_state)
                         replica['state'] = ReplicaState.UNAVAILABLE
-                        replica['archived'] = False
-                        replica['error_message'] = req['err_msg'] if req['err_msg'] else request_core.get_transfer_error(req['state'])
-                        replicas[req['request_type']][req['rule_id']].append(replica)
-                except RequestNotFound:
-                    logger(logging.WARNING, 'Cannot find request %s anymore', req['request_id'])
-
-            # All other failures
-            elif req['state'] in failed_during_submission or req['state'] in failed_no_submission_attempts:
-                try:
-                    if request_core.should_retry_request(req, retry_protocol_mismatches):
-                        new_req = request_core.requeue_and_archive(req, source_ranking_update=False, retry_protocol_mismatches=retry_protocol_mismatches, logger=logger)
-                        logger(logging.WARNING, 'REQUEUED SUBMITTING DID %s:%s REQUEST %s AS %s TRY %s' % (req['scope'],
-                                                                                                           req['name'],
-                                                                                                           req['request_id'],
-                                                                                                           new_req['request_id'],
-                                                                                                           new_req['retry_count']))
-                    else:
-                        # No new_req is return if should_retry_request returns False
-                        logger(logging.WARNING, 'EXCEEDED SUBMITTING DID %s:%s REQUEST %s in state %s', req['scope'], req['name'], req['request_id'], req['state'])
-                        replica['state'] = ReplicaState.UNAVAILABLE
-                        replica['archived'] = False
-                        replica['error_message'] = req['err_msg'] if req['err_msg'] else request_core.get_transfer_error(req['state'])
-                        replicas[req['request_type']][req['rule_id']].append(replica)
+                        replica['error_message'] = req['err_msg'] if req['err_msg'] else request_core.get_transfer_error(req_state)
+                        replicas[request_type][rule_id].append(replica)
                 except RequestNotFound:
                     logger(logging.WARNING, 'Cannot find request %s anymore', req['request_id'])
 
@@ -348,11 +335,11 @@ def _finish_requests(
     __handle_terminated_replicas(replicas, logger=logger)
 
 
-def __get_undeterministic_rses(logger: LoggerFunction = logging.log) -> list[str]:
+def __get_undeterministic_rses(logger: LoggerFunction = logging.log) -> set[str]:
     """
     Get the undeterministic rses from the database
 
-    :returns:  List of undeterministic rses
+    :returns:  Set of undeterministic rses
     """
     key = 'undeterministic_rses'
     result = REGION.get(key)
@@ -363,14 +350,14 @@ def __get_undeterministic_rses(logger: LoggerFunction = logging.log) -> list[str
             REGION.set(key, result)
         except Exception as error:
             logger(logging.WARNING, "Failed to set dogpile cache, error: %s", str(error))
-    return result
+    return set(result)
 
 
 def __check_suspicious_files(
         req: RequestDict,
         suspicious_patterns: list[re.Pattern],
         logger: LoggerFunction = logging.log
-) -> bool:
+) -> None:
     """
     Check suspicious files when a transfer failed.
 
@@ -379,7 +366,7 @@ def __check_suspicious_files(
     """
     is_suspicious = False
     if not suspicious_patterns:
-        return is_suspicious
+        return
 
     try:
         logger(logging.DEBUG, "Checking suspicious file for request: %s, transfer error: %s", req['request_id'], req['err_msg'])
@@ -400,44 +387,36 @@ def __check_suspicious_files(
                     replica_core.declare_bad_file_replicas(pfns, reason=reason, issuer=InternalAccount('root', vo=req['scope'].vo), status=BadFilesStatus.SUSPICIOUS)
     except Exception as error:
         logger(logging.WARNING, "Failed to check suspicious file with request: %s - %s", req['request_id'], str(error))
-    return is_suspicious
 
 
 def __handle_terminated_replicas(
-        replicas: dict[str, dict[str, list[dict[str, Any]]]],
+        replicas_dict: dict[RequestType, dict[str, list[dict[str, Any]]]],
         logger: LoggerFunction = logging.log
 ) -> None:
     """
     Used by finisher to handle available and unavailable replicas.
 
-    :param replicas: List of replicas.
+    :param replicas_dict: Dict of replicas.
     """
-
-    for req_type in replicas:
-        for rule_id in replicas[req_type]:
+    for req_type, replicas_by_rule_id in replicas_dict.items():
+        for rule_id, replicas in replicas_by_rule_id.items():
             try:
-                __update_bulk_replicas(replicas[req_type][rule_id], logger=logger)
+                __update_bulk_replicas(replicas, logger=logger)
             except (UnsupportedOperation, ReplicaNotFound):
                 # one replica in the bulk cannot be found. register it one by one
                 logger(logging.WARNING, 'Problem to bulk update the replicas states. Will try one by one')
-                for replica in replicas[req_type][rule_id]:
+                for replica in replicas:
                     try:
                         __update_replica(replica, logger=logger)
                     except (DatabaseException, DatabaseError) as error:
-                        if (re.match(ORACLE_RESOURCE_BUSY_REGEX, error.args[0])
-                                or re.match(ORACLE_DEADLOCK_DETECTED_REGEX, error.args[0])
-                                or re.match(PSQL_PSYCOPG_LOCK_NOT_AVAILABLE_REGEX, str(error.args[0]))
-                                or MYSQL_LOCK_WAIT_TIMEOUT_EXCEEDED in error.args[0]):
+                        if (__is_lock_error(error)):
                             logger(logging.WARNING, "Locks detected when handling replica %s:%s at RSE %s", replica['scope'], replica['name'], replica['rse_id'])
                         else:
                             logger(logging.ERROR, "Could not finish handling replicas %s:%s at RSE %s", replica['scope'], replica['name'], replica['rse_id'], exc_info=True)
                     except Exception as error:
                         logger(logging.ERROR, "Something unexpected happened when updating replica state for transfer %s:%s at %s (%s)", replica['scope'], replica['name'], replica['rse_id'], str(error))
             except (DatabaseException, DatabaseError) as error:
-                if (re.match(ORACLE_RESOURCE_BUSY_REGEX, error.args[0])
-                        or re.match(ORACLE_DEADLOCK_DETECTED_REGEX, error.args[0])
-                        or re.match(PSQL_PSYCOPG_LOCK_NOT_AVAILABLE_REGEX, str(error.args[0]))
-                        or MYSQL_LOCK_WAIT_TIMEOUT_EXCEEDED in error.args[0]):
+                if __is_lock_error(error):
                     logger(logging.WARNING, "Locks detected when handling replicas on %s rule %s, update updated time.", req_type, rule_id)
                     try:
                         request_core.touch_requests_by_rule(rule_id)
@@ -449,31 +428,36 @@ def __handle_terminated_replicas(
                 logger(logging.ERROR, "Something unexpected happened when handling replicas on %s rule %s", req_type, rule_id, exc_info=True)
 
 
+def __is_lock_error(error: Union[DatabaseException, DatabaseError]) -> bool:
+    msg = str(error.args[0])
+    return bool(re.match(ORACLE_RESOURCE_BUSY_REGEX, msg)
+                or re.match(ORACLE_DEADLOCK_DETECTED_REGEX, msg)
+                or re.match(PSQL_PSYCOPG_LOCK_NOT_AVAILABLE_REGEX, msg)
+                or MYSQL_LOCK_WAIT_TIMEOUT_EXCEEDED in msg)
+
+
 @transactional_session
 def __update_bulk_replicas(
     replicas: list[dict[str, Any]],
     *,
     session: "Session",
     logger: LoggerFunction = logging.log
-) -> Literal[True]:
+) -> None:
     """
     Used by finisher to handle available and unavailable replicas belongs to same rule in bulk way.
 
     :param replicas:              List of replicas.
     :param session:               The database session to use.
-    :returns commit_or_rollback:  Boolean.
     """
     try:
         replica_core.update_replicas_states(replicas, nowait=True, session=session)
     except ReplicaNotFound as error:
         logger(logging.WARNING, 'Failed to bulk update replicas, will do it one by one: %s', str(error))
-        raise ReplicaNotFound(error)
+        raise
 
     for replica in replicas:
-        if not replica['archived']:
-            request_core.archive_request(replica['request_id'], session=session)
+        request_core.archive_request(replica['request_id'], session=session)
         logger(logging.INFO, "HANDLED REQUEST %s DID %s:%s AT RSE %s STATE %s", replica['request_id'], replica['scope'], replica['name'], replica['rse_id'], str(replica['state']))
-    return True
 
 
 @transactional_session
@@ -489,47 +473,42 @@ def __update_replica(
     :param replica:               Replica as a dictionary.
     :param rule_id:               RULE id.
     :param session:               The database session to use.
-    :returns commit_or_rollback:  Boolean.
     """
     try:
-        replica_found = True
         try:
             replica_core.update_replicas_states([replica], nowait=True, session=session)
         except ReplicaNotFound:
-            replica_found = False
-
-        if not replica_found and replica['state'] == ReplicaState.AVAILABLE and replica['request_type'] != RequestType.STAGEIN:
-            # FTS tells us that the Replica was successfully transferred, but there is no such replica in Rucio,
-            # this can happen if the replica was deleted from rucio in the meantime. As fts tells us that the
-            # replica is available, there is a high probability that we just generated dark data.
-            # This opportunistic workflow tries to cleanup this dark data by adding a replica with an expired
-            # tombstone and letting reaper take care of its deletion.
-            logger(logging.INFO, "Replica cannot be found. Adding a replica %s:%s AT RSE %s with tombstone=utcnow", replica['scope'], replica['name'], replica['rse_id'])
-            add_replica_kwargs = {
-                'rse_id': replica['rse_id'],
-                'scope': replica['scope'],
-                'name': replica['name'],
-                'bytes_': replica['bytes'],
-                'account': InternalAccount('root', vo=replica['scope'].vo),  # it will deleted immediately, do we need to get the accurate account from rule?
-                'adler32': replica['adler32'],
-                'tombstone': datetime.datetime.utcnow(),
-            }
-            try:
+            if replica['state'] == ReplicaState.AVAILABLE and replica['request_type'] != RequestType.STAGEIN:
+                # FTS tells us that the Replica was successfully transferred, but there is no such replica in Rucio,
+                # this can happen if the replica was deleted from rucio in the meantime. As fts tells us that the
+                # replica is available, there is a high probability that we just generated dark data.
+                # This opportunistic workflow tries to cleanup this dark data by adding a replica with an expired
+                # tombstone and letting reaper take care of its deletion.
+                logger(logging.INFO, "Replica cannot be found. Adding a replica %s:%s AT RSE %s with tombstone=utcnow", replica['scope'], replica['name'], replica['rse_id'])
+                add_replica_kwargs = {
+                    'rse_id': replica['rse_id'],
+                    'scope': replica['scope'],
+                    'name': replica['name'],
+                    'bytes_': replica['bytes'],
+                    'account': InternalAccount('root', vo=replica['scope'].vo),  # it will deleted immediately, do we need to get the accurate account from rule?
+                    'adler32': replica['adler32'],
+                    'tombstone': datetime.datetime.utcnow(),
+                }
                 try:
-                    replica_core.add_replica(**add_replica_kwargs, pfn=replica['pfn'] if 'pfn' in replica else None, session=session)
-                except RSEProtocolNotSupported as error:
-                    # The pfn cannot be matched to any of the protocols configured on the RSE.
-                    # Most probably the RSE protocol configuration changed since the submission.
-                    # Try again without explicit pfn. On non-deterministic RSEs it will fail
-                    # with UnsupportedOperation exception
-                    logger(logging.ERROR, 'Protocol not supported for DID %s:%s at RSE %s - potential dark data - %s', replica['scope'], replica['name'], replica['rse_id'], str(error))
-                    replica_core.add_replica(**add_replica_kwargs, pfn=None, session=session)
-            except Exception as error:
-                logger(logging.ERROR, 'Cannot register replica for DID %s:%s at RSE %s - potential dark data - %s', replica['scope'], replica['name'], replica['rse_id'], str(error))
-                raise
+                    try:
+                        replica_core.add_replica(**add_replica_kwargs, pfn=replica['pfn'], session=session)
+                    except RSEProtocolNotSupported as error:
+                        # The pfn cannot be matched to any of the protocols configured on the RSE.
+                        # Most probably the RSE protocol configuration changed since the submission.
+                        # Try again without explicit pfn. On non-deterministic RSEs it will fail
+                        # with UnsupportedOperation exception
+                        logger(logging.ERROR, 'Protocol not supported for DID %s:%s at RSE %s - potential dark data - %s', replica['scope'], replica['name'], replica['rse_id'], str(error))
+                        replica_core.add_replica(**add_replica_kwargs, pfn=None, session=session)
+                except Exception as error:
+                    logger(logging.ERROR, 'Cannot register replica for DID %s:%s at RSE %s - potential dark data - %s', replica['scope'], replica['name'], replica['rse_id'], str(error))
+                    raise
 
-        if not replica['archived']:
-            request_core.archive_request(replica['request_id'], session=session)
+        request_core.archive_request(replica['request_id'], session=session)
 
     except Exception as error:
         logger(logging.WARNING, "ERROR WHEN HANDLING REQUEST %s DID %s:%s AT RSE %s STATE %s: %s", replica['request_id'], replica['scope'], replica['name'], replica['rse_id'], str(replica['state']), str(error))
