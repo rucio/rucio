@@ -12,7 +12,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import argparse
+import importlib.machinery
+import importlib.util
+import os
 from datetime import datetime, timedelta
+from pathlib import Path
 
 import pytest
 
@@ -324,3 +329,58 @@ class TestRucioClients:
 
         # rule
         assert list(client.list_replication_rules()) is not None
+
+
+@pytest.mark.noparallel(reason='Modifies RUCIO_CONFIG environment variable and config cache.')
+def test_multi_host_reads_all_server_configs_from_initial_config(tmp_path, monkeypatch, capsys):
+    """CLIENT(USER): Multi-host commands resolve all server config files from the initial config."""
+    from rucio.common.config import clean_cached_config, config_get
+
+    config1 = tmp_path / 'config1.cfg'
+    config2 = tmp_path / 'config2.cfg'
+
+    config1.write_text(
+        '[client]\n'
+        'rucio_host = https://host1\n'
+        'multi_host_commands = whoami, ping\n'
+        'multi_host_servers = server 1, server 2\n\n'
+        '[server 1]\n'
+        f'config_file = {config2}\n\n'
+        '[server 2]\n'
+        f'config_file = {config1}\n'
+    )
+    config2.write_text(
+        '[client]\n'
+        'rucio_host = https://host2\n'
+    )
+
+    bin_rucio_path = Path(__file__).resolve().parent.parent / 'bin' / 'rucio'
+    loader = importlib.machinery.SourceFileLoader('rucio_bin_script', str(bin_rucio_path))
+    spec = importlib.util.spec_from_loader('rucio_bin_script', loader)
+    assert spec is not None
+    bin_rucio = importlib.util.module_from_spec(spec)
+    loader.exec_module(bin_rucio)
+
+    monkeypatch.setenv('RUCIO_CONFIG', str(config1))
+    clean_cached_config()
+
+    calls = []
+
+    def fake_run_command(args, use_multi_host_functionality):
+        rucio_host = config_get('client', 'rucio_host')
+        calls.append((os.environ['RUCIO_CONFIG'], rucio_host, use_multi_host_functionality))
+
+    monkeypatch.setattr(bin_rucio, 'run_command', fake_run_command)
+
+    try:
+        bin_rucio.run_multi_host_commands(argparse.Namespace(help=False, version=False))
+    finally:
+        clean_cached_config()
+
+    out = capsys.readouterr().out
+    assert calls == [
+        (str(config2), 'https://host2', True),
+        (str(config1), 'https://host1', True),
+    ]
+    assert 'Result from server 1.' in out
+    assert 'Result from server 2.' in out
