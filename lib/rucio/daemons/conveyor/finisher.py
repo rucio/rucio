@@ -276,7 +276,6 @@ def _finish_requests(
 
             if req['state'] == RequestState.DONE:
                 replica['state'] = ReplicaState.AVAILABLE
-                replica['archived'] = False
 
                 # for TAPE, replica path is needed
                 if req['request_type'] in (RequestType.TRANSFER, RequestType.STAGEIN) and req['dest_rse_id'] in undeterministic_rses:
@@ -464,8 +463,7 @@ def __update_bulk_replicas(
         raise
 
     for replica in replicas:
-        if not replica['archived']:
-            request_core.archive_request(replica['request_id'], session=session)
+        request_core.archive_request(replica['request_id'], session=session)
         logger(logging.INFO, "HANDLED REQUEST %s DID %s:%s AT RSE %s STATE %s", replica['request_id'], replica['scope'], replica['name'], replica['rse_id'], str(replica['state']))
 
 
@@ -519,8 +517,7 @@ def __update_replica(
                 logger(logging.ERROR, 'Cannot register replica for DID %s:%s at RSE %s - potential dark data - %s', replica['scope'], replica['name'], replica['rse_id'], str(error))
                 raise
 
-        if not replica['archived']:
-            request_core.archive_request(replica['request_id'], session=session)
+        request_core.archive_request(replica['request_id'], session=session)
 
     except Exception as error:
         logger(logging.WARNING, "ERROR WHEN HANDLING REQUEST %s DID %s:%s AT RSE %s STATE %s: %s", replica['request_id'], replica['scope'], replica['name'], replica['rse_id'], str(replica['state']), str(error))
