@@ -123,27 +123,25 @@ def _handle_requests(
     if not reqs:
         return
 
-    try:
-        logger(logging.DEBUG, 'Updating %i requests', len(reqs))
+    logger(logging.DEBUG, 'Updating %i requests', len(reqs))
 
-        total_stopwatch = Stopwatch()
+    total_stopwatch = Stopwatch()
 
-        for chunk in chunks(reqs, bulk):
-            try:
-                stopwatch = Stopwatch()
-                _finish_requests(topology, chunk, suspicious_patterns, retry_protocol_mismatches, logger=logger)
-                METRICS.timer('handle_requests_time').observe(stopwatch.elapsed / (len(chunk) or 1))
-                METRICS.counter('handle_requests').inc(len(chunk))
-            except Exception as error:
-                logger(logging.WARNING, '%s', str(error))
+    for chunk in chunks(reqs, bulk):
+        try:
+            stopwatch = Stopwatch()
+            _finish_requests(topology, chunk, suspicious_patterns, retry_protocol_mismatches, logger=logger)
+            METRICS.timer('handle_requests_time').observe(stopwatch.elapsed / (len(chunk) or 1))
+            METRICS.counter('handle_requests').inc(len(chunk))
+        except (DatabaseException, DatabaseError) as error:
+            if __is_lock_error(error):
+                logger(logging.WARNING, "Lock detected when handling request - skipping: %s", str(error))
+            else:
+                raise
+        except Exception as error:
+            logger(logging.WARNING, "%s", str(error))
 
-        logger(logging.DEBUG, 'Finish to update %s finished requests in %s seconds', len(reqs), total_stopwatch.elapsed)
-
-    except (DatabaseException, DatabaseError) as error:
-        if __is_lock_error(error):
-            logger(logging.WARNING, 'Lock detected when handling request - skipping: %s', str(error))
-        else:
-            raise
+    logger(logging.DEBUG, 'Finish to update %s finished requests in %s seconds', len(reqs), total_stopwatch.elapsed)
 
 
 def finisher(
