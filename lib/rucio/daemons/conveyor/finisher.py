@@ -256,29 +256,32 @@ def _finish_requests(
     :param retry_protocol_mismatches:    Boolean to retry the transfer in case of protocol mismatch.
     """
 
-    failed_during_submission = [RequestState.SUBMITTING, RequestState.SUBMISSION_FAILED, RequestState.LOST]
-    failed_no_submission_attempts = [RequestState.NO_SOURCES, RequestState.ONLY_TAPE_SOURCES, RequestState.MISMATCH_SCHEME]
+    failed_states = {RequestState.SUBMITTING, RequestState.SUBMISSION_FAILED, RequestState.LOST, RequestState.NO_SOURCES, RequestState.ONLY_TAPE_SOURCES, RequestState.MISMATCH_SCHEME, RequestState.FAILED}
     undeterministic_rses = __get_undeterministic_rses(logger=logger)
     protocol_factory = ProtocolFactory()
     replicas: dict[RequestType, dict[str, list[dict[str, Any]]]] = defaultdict(lambda: defaultdict(list))
     for req in reqs:
         try:
-            replica = {'scope': req['scope'], 'name': req['name'], 'rse_id': req['dest_rse_id'], 'bytes': req['bytes'], 'adler32': req['adler32'], 'request_id': req['request_id']}
+            req_state = req['state']
+            request_type = req['request_type']
+            rule_id = req['rule_id']
+            replica = {
+                "scope": req["scope"],
+                "name": req["name"],
+                "rse_id": req["dest_rse_id"],
+                "bytes": req["bytes"],
+                "adler32": req["adler32"],
+                "request_id": req["request_id"],
+                "pfn": req["dest_url"],
+                "request_type": request_type,
+                "error_message": None,
+            }
 
-            replica['pfn'] = req['dest_url']
-            replica['request_type'] = req['request_type']
-            replica['error_message'] = None
-
-            if req['request_type'] not in replicas:
-                replicas[req['request_type']] = {}
-            if req['rule_id'] not in replicas[req['request_type']]:
-                replicas[req['request_type']][req['rule_id']] = []
-
-            if req['state'] == RequestState.DONE:
+            if req_state == RequestState.DONE:
                 replica['state'] = ReplicaState.AVAILABLE
 
                 # for TAPE, replica path is needed
-                if req['request_type'] in (RequestType.TRANSFER, RequestType.STAGEIN) and req['dest_rse_id'] in undeterministic_rses:
+                if request_type in (RequestType.TRANSFER, RequestType.STAGEIN) and req['dest_rse_id'] in undeterministic_rses:
                     dst_rse = topology[req['dest_rse_id']].ensure_loaded(load_info=True)
                     pfn = req['dest_url']
                     scheme = urlparse(pfn).scheme
@@ -287,48 +290,30 @@ def _finish_requests(
                     replica['path'] = os.path.join(path, os.path.basename(pfn))
 
                 # replica should not be added to replicas until all info are filled
-                replicas[req['request_type']][req['rule_id']].append(replica)
+                replicas[request_type][rule_id].append(replica)
 
             # Standard failure from the transfer tool
-            elif req['state'] == RequestState.FAILED:
-                __check_suspicious_files(req, suspicious_patterns, logger=logger)
+            elif req_state in failed_states:
+                if req_state == RequestState.FAILED:
+                    __check_suspicious_files(req, suspicious_patterns, logger=logger)
                 try:
                     if request_core.should_retry_request(req, retry_protocol_mismatches):
-                        new_req = request_core.requeue_and_archive(req, source_ranking_update=True, retry_protocol_mismatches=retry_protocol_mismatches, logger=logger)
+                        is_transfer_failure = req_state == RequestState.FAILED
+                        new_req = request_core.requeue_and_archive(req, source_ranking_update=is_transfer_failure, retry_protocol_mismatches=retry_protocol_mismatches, logger=logger)
                         # should_retry_request and requeue_and_archive are not in one session,
                         # another process can requeue_and_archive and this one will return None.
-                        logger(logging.WARNING, 'REQUEUED DID %s:%s REQUEST %s AS %s TRY %s' % (req['scope'],
+                        logger(logging.WARNING, 'REQUEUED %sDID %s:%s REQUEST %s AS %s TRY %s' % ('' if is_transfer_failure else 'SUBMITTING ',
+                                                                                                req['scope'],
                                                                                                 req['name'],
                                                                                                 req['request_id'],
                                                                                                 new_req['request_id'],
                                                                                                 new_req['retry_count']))
                     else:
                         # No new_req is return if should_retry_request returns False
-                        logger(logging.WARNING, 'EXCEEDED SUBMITTING DID %s:%s REQUEST %s in state %s', req['scope'], req['name'], req['request_id'], req['state'])
+                        logger(logging.WARNING, 'EXCEEDED SUBMITTING DID %s:%s REQUEST %s in state %s', req['scope'], req['name'], req['request_id'], req_state)
                         replica['state'] = ReplicaState.UNAVAILABLE
-                        replica['archived'] = False
-                        replica['error_message'] = req['err_msg'] if req['err_msg'] else request_core.get_transfer_error(req['state'])
-                        replicas[req['request_type']][req['rule_id']].append(replica)
-                except RequestNotFound:
-                    logger(logging.WARNING, 'Cannot find request %s anymore', req['request_id'])
-
-            # All other failures
-            elif req['state'] in failed_during_submission or req['state'] in failed_no_submission_attempts:
-                try:
-                    if request_core.should_retry_request(req, retry_protocol_mismatches):
-                        new_req = request_core.requeue_and_archive(req, source_ranking_update=False, retry_protocol_mismatches=retry_protocol_mismatches, logger=logger)
-                        logger(logging.WARNING, 'REQUEUED SUBMITTING DID %s:%s REQUEST %s AS %s TRY %s' % (req['scope'],
-                                                                                                           req['name'],
-                                                                                                           req['request_id'],
-                                                                                                           new_req['request_id'],
-                                                                                                           new_req['retry_count']))
-                    else:
-                        # No new_req is return if should_retry_request returns False
-                        logger(logging.WARNING, 'EXCEEDED SUBMITTING DID %s:%s REQUEST %s in state %s', req['scope'], req['name'], req['request_id'], req['state'])
-                        replica['state'] = ReplicaState.UNAVAILABLE
-                        replica['archived'] = False
-                        replica['error_message'] = req['err_msg'] if req['err_msg'] else request_core.get_transfer_error(req['state'])
-                        replicas[req['request_type']][req['rule_id']].append(replica)
+                        replica['error_message'] = req['err_msg'] if req['err_msg'] else request_core.get_transfer_error(req_state)
+                        replicas[request_type][rule_id].append(replica)
                 except RequestNotFound:
                     logger(logging.WARNING, 'Cannot find request %s anymore', req['request_id'])
 
