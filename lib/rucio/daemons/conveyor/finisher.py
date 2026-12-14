@@ -15,14 +15,14 @@
 """
 Conveyor finisher is a daemon to update replicas and rules based on requests.
 """
-
 import datetime
 import functools
 import logging
 import os
 import re
 import threading
-from typing import TYPE_CHECKING, Any, Literal, Optional, Union
+from collections import defaultdict
+from typing import TYPE_CHECKING, Any, Optional, Union
 from urllib.parse import urlparse
 
 from dogpile.cache.api import NoValue
@@ -260,7 +260,7 @@ def _finish_requests(
     failed_no_submission_attempts = [RequestState.NO_SOURCES, RequestState.ONLY_TAPE_SOURCES, RequestState.MISMATCH_SCHEME]
     undeterministic_rses = __get_undeterministic_rses(logger=logger)
     protocol_factory = ProtocolFactory()
-    replicas = {}
+    replicas: dict[RequestType, dict[str, list[dict[str, Any]]]] = defaultdict(lambda: defaultdict(list))
     for req in reqs:
         try:
             replica = {'scope': req['scope'], 'name': req['name'], 'rse_id': req['dest_rse_id'], 'bytes': req['bytes'], 'adler32': req['adler32'], 'request_id': req['request_id']}
@@ -343,11 +343,11 @@ def _finish_requests(
     __handle_terminated_replicas(replicas, logger=logger)
 
 
-def __get_undeterministic_rses(logger: LoggerFunction = logging.log) -> list[str]:
+def __get_undeterministic_rses(logger: LoggerFunction = logging.log) -> set[str]:
     """
     Get the undeterministic rses from the database
 
-    :returns:  List of undeterministic rses
+    :returns:  Set of undeterministic rses
     """
     key = 'undeterministic_rses'
     result = REGION.get(key)
@@ -358,14 +358,14 @@ def __get_undeterministic_rses(logger: LoggerFunction = logging.log) -> list[str
             REGION.set(key, result)
         except Exception as error:
             logger(logging.WARNING, "Failed to set dogpile cache, error: %s", str(error))
-    return result
+    return set(result)
 
 
 def __check_suspicious_files(
         req: RequestDict,
         suspicious_patterns: list[re.Pattern],
         logger: LoggerFunction = logging.log
-) -> bool:
+) -> None:
     """
     Check suspicious files when a transfer failed.
 
@@ -374,7 +374,7 @@ def __check_suspicious_files(
     """
     is_suspicious = False
     if not suspicious_patterns:
-        return is_suspicious
+        return
 
     try:
         logger(logging.DEBUG, "Checking suspicious file for request: %s, transfer error: %s", req['request_id'], req['err_msg'])
@@ -395,27 +395,25 @@ def __check_suspicious_files(
                     replica_core.declare_bad_file_replicas(pfns, reason=reason, issuer=InternalAccount('root', vo=req['scope'].vo), status=BadFilesStatus.SUSPICIOUS)
     except Exception as error:
         logger(logging.WARNING, "Failed to check suspicious file with request: %s - %s", req['request_id'], str(error))
-    return is_suspicious
 
 
 def __handle_terminated_replicas(
-        replicas: dict[str, dict[str, list[dict[str, Any]]]],
+        replicas_dict: dict[RequestType, dict[str, list[dict[str, Any]]]],
         logger: LoggerFunction = logging.log
 ) -> None:
     """
     Used by finisher to handle available and unavailable replicas.
 
-    :param replicas: List of replicas.
+    :param replicas_dict: Dict of replicas.
     """
-
-    for req_type in replicas:
-        for rule_id in replicas[req_type]:
+    for req_type, replicas_by_rule_id in replicas_dict.items():
+        for rule_id, replicas in replicas_by_rule_id.items():
             try:
-                __update_bulk_replicas(replicas[req_type][rule_id], logger=logger)
+                __update_bulk_replicas(replicas, logger=logger)
             except (UnsupportedOperation, ReplicaNotFound):
                 # one replica in the bulk cannot be found. register it one by one
                 logger(logging.WARNING, 'Problem to bulk update the replicas states. Will try one by one')
-                for replica in replicas[req_type][rule_id]:
+                for replica in replicas:
                     try:
                         __update_replica(replica, logger=logger)
                     except (DatabaseException, DatabaseError) as error:
@@ -452,25 +450,23 @@ def __update_bulk_replicas(
     *,
     session: "Session",
     logger: LoggerFunction = logging.log
-) -> Literal[True]:
+) -> None:
     """
     Used by finisher to handle available and unavailable replicas belongs to same rule in bulk way.
 
     :param replicas:              List of replicas.
     :param session:               The database session to use.
-    :returns commit_or_rollback:  Boolean.
     """
     try:
         replica_core.update_replicas_states(replicas, nowait=True, session=session)
     except ReplicaNotFound as error:
         logger(logging.WARNING, 'Failed to bulk update replicas, will do it one by one: %s', str(error))
-        raise ReplicaNotFound(error)
+        raise
 
     for replica in replicas:
         if not replica['archived']:
             request_core.archive_request(replica['request_id'], session=session)
         logger(logging.INFO, "HANDLED REQUEST %s DID %s:%s AT RSE %s STATE %s", replica['request_id'], replica['scope'], replica['name'], replica['rse_id'], str(replica['state']))
-    return True
 
 
 @transactional_session
@@ -486,10 +482,8 @@ def __update_replica(
     :param replica:               Replica as a dictionary.
     :param rule_id:               RULE id.
     :param session:               The database session to use.
-    :returns commit_or_rollback:  Boolean.
     """
     try:
-        replica_found = True
         try:
             replica_core.update_replicas_states([replica], nowait=True, session=session)
         except ReplicaNotFound:
