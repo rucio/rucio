@@ -470,37 +470,35 @@ def __update_replica(
         try:
             replica_core.update_replicas_states([replica], nowait=True, session=session)
         except ReplicaNotFound:
-            replica_found = False
-
-        if not replica_found and replica['state'] == ReplicaState.AVAILABLE and replica['request_type'] != RequestType.STAGEIN:
-            # FTS tells us that the Replica was successfully transferred, but there is no such replica in Rucio,
-            # this can happen if the replica was deleted from rucio in the meantime. As fts tells us that the
-            # replica is available, there is a high probability that we just generated dark data.
-            # This opportunistic workflow tries to cleanup this dark data by adding a replica with an expired
-            # tombstone and letting reaper take care of its deletion.
-            logger(logging.INFO, "Replica cannot be found. Adding a replica %s:%s AT RSE %s with tombstone=utcnow", replica['scope'], replica['name'], replica['rse_id'])
-            add_replica_kwargs = {
-                'rse_id': replica['rse_id'],
-                'scope': replica['scope'],
-                'name': replica['name'],
-                'bytes_': replica['bytes'],
-                'account': InternalAccount('root', vo=replica['scope'].vo),  # it will deleted immediately, do we need to get the accurate account from rule?
-                'adler32': replica['adler32'],
-                'tombstone': datetime.datetime.utcnow(),
-            }
-            try:
+            if replica['state'] == ReplicaState.AVAILABLE and replica['request_type'] != RequestType.STAGEIN:
+                # FTS tells us that the Replica was successfully transferred, but there is no such replica in Rucio,
+                # this can happen if the replica was deleted from rucio in the meantime. As fts tells us that the
+                # replica is available, there is a high probability that we just generated dark data.
+                # This opportunistic workflow tries to cleanup this dark data by adding a replica with an expired
+                # tombstone and letting reaper take care of its deletion.
+                logger(logging.INFO, "Replica cannot be found. Adding a replica %s:%s AT RSE %s with tombstone=utcnow", replica['scope'], replica['name'], replica['rse_id'])
+                add_replica_kwargs = {
+                    'rse_id': replica['rse_id'],
+                    'scope': replica['scope'],
+                    'name': replica['name'],
+                    'bytes_': replica['bytes'],
+                    'account': InternalAccount('root', vo=replica['scope'].vo),  # it will deleted immediately, do we need to get the accurate account from rule?
+                    'adler32': replica['adler32'],
+                    'tombstone': datetime.datetime.utcnow(),
+                }
                 try:
-                    replica_core.add_replica(**add_replica_kwargs, pfn=replica['pfn'] if 'pfn' in replica else None, session=session)
-                except RSEProtocolNotSupported as error:
-                    # The pfn cannot be matched to any of the protocols configured on the RSE.
-                    # Most probably the RSE protocol configuration changed since the submission.
-                    # Try again without explicit pfn. On non-deterministic RSEs it will fail
-                    # with UnsupportedOperation exception
-                    logger(logging.ERROR, 'Protocol not supported for DID %s:%s at RSE %s - potential dark data - %s', replica['scope'], replica['name'], replica['rse_id'], str(error))
-                    replica_core.add_replica(**add_replica_kwargs, pfn=None, session=session)
-            except Exception as error:
-                logger(logging.ERROR, 'Cannot register replica for DID %s:%s at RSE %s - potential dark data - %s', replica['scope'], replica['name'], replica['rse_id'], str(error))
-                raise
+                    try:
+                        replica_core.add_replica(**add_replica_kwargs, pfn=replica['pfn'], session=session)
+                    except RSEProtocolNotSupported as error:
+                        # The pfn cannot be matched to any of the protocols configured on the RSE.
+                        # Most probably the RSE protocol configuration changed since the submission.
+                        # Try again without explicit pfn. On non-deterministic RSEs it will fail
+                        # with UnsupportedOperation exception
+                        logger(logging.ERROR, 'Protocol not supported for DID %s:%s at RSE %s - potential dark data - %s', replica['scope'], replica['name'], replica['rse_id'], str(error))
+                        replica_core.add_replica(**add_replica_kwargs, pfn=None, session=session)
+                except Exception as error:
+                    logger(logging.ERROR, 'Cannot register replica for DID %s:%s at RSE %s - potential dark data - %s', replica['scope'], replica['name'], replica['rse_id'], str(error))
+                    raise
 
         request_core.archive_request(replica['request_id'], session=session)
 
