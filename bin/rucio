@@ -44,6 +44,17 @@ def run_command(args, use_multi_host_functionality):
             sys.exit(1)
 
 
+def run_multi_host_commands(args):
+    multi_host_servers = config_get_list('client', 'multi_host_servers')
+    server_configs = [(host, config_get(host, 'config_file')) for host in multi_host_servers]
+    for host, config in server_configs:
+        clean_cached_config()
+        os.environ['RUCIO_CONFIG'] = config
+        print('Result from {}.'.format(host))
+
+        run_command(args, True)
+
+
 if __name__ == "__main__":
 
     parser = argparse.ArgumentParser(add_help=False)
@@ -63,13 +74,6 @@ if __name__ == "__main__":
                 use_multi_host = True
 
     if use_multi_host:
-        multi_host_servers = config_get_list('client', 'multi_host_servers')
-        for host in multi_host_servers:
-            config = config_get(host, 'config_file')
-            clean_cached_config()
-            os.environ['RUCIO_CONFIG'] = config
-            print('Result from {}.'.format(host))
-
-            run_command(args, use_multi_host)
+        run_multi_host_commands(args)
     else:
         run_command(args, use_multi_host)
