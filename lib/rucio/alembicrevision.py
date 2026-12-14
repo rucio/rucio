@@ -12,4 +12,4 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-ALEMBIC_REVISION = '1bd076539b6e'  # the current alembic head revision
+ALEMBIC_REVISION = '96301768a11d'  # the current alembic head revision
