@@ -25,7 +25,7 @@ from itertools import groupby
 from re import match
 from struct import unpack
 from traceback import format_exc
-from typing import TYPE_CHECKING, Any, Literal, Optional, Union
+from typing import TYPE_CHECKING, Any, Literal, Optional, Union, cast
 
 import requests
 from dogpile.cache.api import NO_VALUE
@@ -512,23 +512,37 @@ def declare_bad_file_replicas(
     unknown_replicas: dict[str, list[str]] = {}
     if replicas:
         type_ = type(replicas[0])
-        files_to_declare = {}
-        scheme = None
         for replica in replicas:
             if not isinstance(replica, type_):
                 raise exception.InvalidType('Replicas must be specified either as a list of string or a list of dicts')
+
+        # work_items: list of (rse_id, scheme, files) to process
+        work_items: list[tuple[str, Optional[str], list]] = []
+
         if type_ is str:
-            scheme, files_to_declare, unknown_replicas = get_pfn_to_rse(replicas, vo=issuer.vo, session=session)
+            # Group PFNs by scheme to allow mixed protocols in a single call
+            pfns_by_scheme: dict[str, list[str]] = {}
+            for pfn in cast("list[str]", replicas):
+                pfns_by_scheme.setdefault(pfn.split(':')[0], []).append(pfn)
+            for scheme_pfns in pfns_by_scheme.values():
+                scheme, files_for_scheme, unknown_for_scheme = get_pfn_to_rse(scheme_pfns, vo=issuer.vo, session=session)
+                for rse_id, rse_pfns in files_for_scheme.items():
+                    work_items.append((rse_id, scheme, rse_pfns))
+                unknown_replicas.update(unknown_for_scheme)
         else:
+            files_by_rse: dict[str, list] = {}
             for replica in replicas:
                 rse_id = replica['rse_id']  # type: ignore
-                files_to_declare.setdefault(rse_id, []).append(replica)
-        for rse_id in files_to_declare:
-            notdeclared = __declare_bad_file_replicas(files_to_declare[rse_id], rse_id, reason, issuer,
+                files_by_rse.setdefault(rse_id, []).append(replica)
+            for rse_id, rse_replicas in files_by_rse.items():
+                work_items.append((rse_id, None, rse_replicas))
+
+        for rse_id, scheme, files in work_items:
+            notdeclared = __declare_bad_file_replicas(files, rse_id, reason, issuer,
                                                       status=status, scheme=scheme,
                                                       force=force, session=session)
             if notdeclared:
-                unknown_replicas[rse_id] = notdeclared
+                unknown_replicas.setdefault(rse_id, []).extend(notdeclared)
     return unknown_replicas
 
 

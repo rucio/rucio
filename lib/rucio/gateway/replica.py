@@ -112,10 +112,15 @@ def declare_bad_file_replicas(
 
     with db_session(DatabaseOperationType.WRITE) as session:
         if as_pfns:
-            scheme, rses_for_replicas, unknowns = replica.get_pfn_to_rse(replicas, vo=vo, session=session)
-            if unknowns:
-                raise exception.ReplicaNotFound("Not all replicas found")
-            rse_ids_to_check = set(rses_for_replicas.keys())
+            # Group PFNs by scheme to allow mixed protocols in a single call
+            pfns_by_scheme: dict[str, list[str]] = {}
+            for pfn in cast("list[str]", replicas):
+                pfns_by_scheme.setdefault(pfn.split(':')[0], []).append(pfn)
+            for scheme_pfns in pfns_by_scheme.values():
+                _, rses_for_replicas, unknowns = replica.get_pfn_to_rse(scheme_pfns, vo=vo, session=session)
+                if unknowns:
+                    raise exception.ReplicaNotFound("Not all replicas found")
+                rse_ids_to_check.update(rses_for_replicas.keys())
         else:
             # replicas is a list[dict] in this path,
             # but the static code analyzer does not see it due to as_pfns logic above,
