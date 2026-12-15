@@ -21,11 +21,12 @@ from rucio.common.config import config_get
 from rucio.common.types import InternalScope
 from rucio.common.utils import generate_uuid
 from rucio.core.account import add_account_attribute
+from rucio.core.identity import add_account_identity, add_identity
 from rucio.core.scope import add_scope
-from rucio.db.sqla.constants import DatabaseOperationType
+from rucio.db.sqla.constants import DatabaseOperationType, IdentityType
 from rucio.db.sqla.session import db_session
 from rucio.gateway.permission import has_permission
-from rucio.tests.common import auth, headers, scope_name_generator, skip_non_belleii
+from rucio.tests.common import auth, headers, loginhdr, scope_name_generator, skip_non_belleii, vohdr
 
 
 class TestPermissionCoreGateway:
@@ -146,11 +147,22 @@ class TestPermissionRest:
         ('set_status', {'scope': 'mock', 'name': 'file1', 'open': True}),
         ('set_metadata', {'scope': 'mock', 'name': 'file1', 'key': 'foo', 'value': 'bar'}),
     ])
-    def test_forbidden(self, action, kwargs, rest_client, random_account, auth_token):
+    def test_forbidden(self, action, kwargs, rest_client, random_account, long_vo):
         """ PERMISSION(REST): Account without premissions get a failure """
+
+        id = generate_uuid()
+        pwd = 'secret'
+        add_identity(id, IdentityType.USERPASS, "un@email.com", pwd)
+        add_account_identity(id, IdentityType.USERPASS, random_account, "un@email.com")
+
+        auth_response = rest_client.get('/auth/userpass', headers=headers(loginhdr(random_account.external, id, pwd), vohdr(long_vo)))
+        assert auth_response.status_code == 200
+        rand_token = auth_response.headers.get('X-Rucio-Auth-Token')
+        assert rand_token
+
         response = rest_client.post(
             f'/accounts/{random_account}/permission/check',
-            headers=headers(auth(auth_token)),
+            headers=headers(auth(rand_token)),
             json={"action": action, "kwargs": kwargs}
         )
         assert response.status_code == 200
@@ -243,3 +255,34 @@ class TestPermissionRest:
             json={"action": "add_rse", "kwargs": {"account": "jdoe"}}
         )
         assert response.status_code == 404  # Account not found
+
+    def test_protect_other_accounts(self, random_account, rest_client, root_account, long_vo, auth_token, jdoe_account):
+        """"PERMISSION(REST): An issuer that is not an admin cannot check other accounts"""
+
+        id = generate_uuid()
+        pwd = 'secret'
+        add_identity(id, IdentityType.USERPASS, "un@email.com", pwd)
+        add_account_identity(id, IdentityType.USERPASS, random_account, "un@email.com")
+
+        auth_response = rest_client.get('/auth/userpass', headers=headers(loginhdr(random_account.external, id, pwd), vohdr(long_vo)))
+        assert auth_response.status_code == 200
+        rand_token = auth_response.headers.get('X-Rucio-Auth-Token')
+        assert rand_token
+
+        # random account is not allowed to check the root account perms
+        d = {"action": "add_rse", "kwargs": {"account": random_account.external}}
+        response = rest_client.post(f"/accounts/{root_account}/permission/check", headers=headers(auth(rand_token)), json=d)
+        assert response.status_code == 401
+
+        # random account is not allowed to check another non-admin account
+        d = {"action": "add_rse", "kwargs": {"account": jdoe_account.external}}
+        response = rest_client.post(f"/accounts/{jdoe_account}/permission/check", headers=headers(auth(rand_token)), json=d)
+        assert response.status_code == 401
+
+        # root also can't check anything
+        response = rest_client.post(f"/accounts/{jdoe_account}/permission/check", headers=headers(auth(auth_token)), json=d)
+        assert response.status_code == 401
+
+        # random account can check its own perms
+        response = rest_client.post(f"/accounts/{random_account}/permission/check", headers=headers(auth(rand_token)), json=d)
+        assert response.status_code == 200

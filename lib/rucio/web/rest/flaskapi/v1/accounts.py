@@ -1326,6 +1326,9 @@ class AccountPermissions(ErrorHandlingMethodView):
         except AccessDenied as err:
             return generate_http_error_flask(401, err)
 
+        if str(request.environ['issuer']) != str(account):
+            return generate_http_error_flask(401, AccessDenied.__name__, "Can only query permissions of own account.")
+
         if not isinstance(params, list):
             params = [{'action': param_get(params, 'action'), 'kwargs': param_get(params, 'kwargs', default={})}]
         for p in params:
