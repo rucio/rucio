@@ -195,6 +195,45 @@ def test_add_attribute(rest_client, auth_token):
     assert response.status_code == 200
 
 
+def test_list_account_attributes_for_suspended_account(rest_client, auth_token):
+    """ ACCOUNT (REST): list account attributes for a suspended account."""
+    account = account_name_generator()
+    request_headers = headers(auth(auth_token))
+    response = rest_client.post(
+        '/accounts/' + account,
+        headers=request_headers,
+        json={'type': 'USER', 'email': 'rucio@email.com'}
+    )
+    assert response.status_code == 201
+
+    try:
+        key = account_name_generator()
+        value = 'test'
+        response = rest_client.post(
+            f'/accounts/{account}/attr/{key}',
+            headers=request_headers,
+            json={'key': key, 'value': value}
+        )
+        assert response.status_code == 201
+
+        response = rest_client.put(
+            '/accounts/' + account,
+            headers=request_headers,
+            json={'status': AccountStatus.SUSPENDED.name}
+        )
+        assert response.status_code == 200
+
+        response = rest_client.get(f'/accounts/{account}/attr/', headers=request_headers)
+        assert response.status_code == 200
+        assert loads(response.get_data(as_text=True)) == [{'key': key, 'value': value}]
+    finally:
+        # A suspended account can not be deleted, so reactivate it first
+        response = rest_client.put('/accounts/' + account, headers=request_headers, json={'status': AccountStatus.ACTIVE.name})
+        assert response.status_code == 200
+        response = rest_client.delete('/accounts/' + account, headers=request_headers)
+        assert response.status_code == 200
+
+
 def test_update_account(rest_client, auth_token):
     """ ACCOUNT (REST): send a PUT to update an account."""
     acntusr = account_name_generator()
