@@ -866,7 +866,14 @@ class DownloadClient:
                 logger(logging.INFO, '%sUsing Implementation (impl): %s ' % (log_prefix, impl))
 
             try:
-                protocol = rsemgr.create_protocol(rse, operation='read', scheme=scheme, impl=impl, auth_token=self.auth_token, logger=logger)
+                protocol = rsemgr.create_protocol(
+                    rse,
+                    operation='read',
+                    scheme=scheme,
+                    impl=impl,
+                    auth_token=self.auth_token,
+                    logger=logger,
+                    domain=d if (d := source.get('domain')) in ('lan', 'wan') else 'wan')
                 protocol.connect()
             except Exception as error:
                 logger(logging.WARNING, '%sFailed to create protocol for PFN: %s' % (log_prefix, pfn))
