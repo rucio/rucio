@@ -1238,7 +1238,84 @@ class GlobalUsage(ErrorHandlingMethodView):
 class AccountPermissions(ErrorHandlingMethodView):
     @check_accept_header_wrapper_flask(['application/json'])
     def post(self, account: str) -> Response:
-        """Verify an account has permissions"""
+        """
+        ---
+        summary: Get account permission for an action
+        description: "Returns the accounts permission for an action."
+        tags:
+          - Account
+          - Permissions
+        parameters:
+        - name: account
+          in: path
+          description: "The account identifier."
+          schema:
+            type: string
+          style: simple
+        requestBody:
+          content:
+            'application/json':
+              schema:
+                oneOf:
+                  - type: object
+                    required:
+                      - action
+                    properties:
+                      action:
+                        description: "The requested permission."
+                        type: string
+                      kwargs:
+                        description: "Additional kwargs for the permission."
+                        type: object
+                  - type: array
+                    items:
+                      type: object
+                      required:
+                        - action
+                      properties:
+                        action:
+                          description: "The requested permission."
+                          type: string
+                        kwargs:
+                          description: "Additional kwargs for the permission."
+                          type: object
+        responses:
+          200:
+            description: "OK"
+            content:
+              application/json:
+                schema:
+                  type: array
+                  items:
+                    type: object
+                    required:
+                      - action
+                      - kwargs
+                      - unknown
+                      - allowed
+                    properties:
+                      action:
+                        description: "Action requested."
+                        type: string
+                      kwargs:
+                        description: "Kwargs supplied for the action."
+                        type: object
+                      allowed:
+                        description: "If action is allowed."
+                        type: boolean
+                      message:
+                        description: "Reason provided on failure."
+                        type: string
+                      unknown:
+                        description: "If the request could be completed."
+                        type: boolean
+          400:
+            description: "Invalid request"
+          401:
+            description: "Invalid Auth Token, Not allowed"
+          404:
+            description: "Account not found"
+        """
         params: Union[dict, list] = json_parse(types=(dict, list))  # type: ignore - json_parse will raise an error on not dict|list.
         vo = request.environ['vo']
         result = []
