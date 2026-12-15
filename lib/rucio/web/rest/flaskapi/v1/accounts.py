@@ -24,10 +24,11 @@ from rucio.common.utils import APIEncoder, render_json
 from rucio.gateway.account import add_account, add_account_attribute, del_account, del_account_attribute, get_account_info, get_usage_history, list_account_attributes, list_accounts, list_identities, update_account
 from rucio.gateway.account_limit import delete_global_account_limit, delete_local_account_limit, get_global_account_limit, get_global_account_usage, get_local_account_limit, get_local_account_usage, set_global_account_limit, set_local_account_limit
 from rucio.gateway.identity import add_account_identity, del_account_identity
+from rucio.gateway.permission import has_permission
 from rucio.gateway.rule import list_replication_rules
 from rucio.gateway.scope import add_scope, get_scopes
 from rucio.web.rest.flaskapi.authenticated_bp import AuthenticatedBlueprint
-from rucio.web.rest.flaskapi.v1.common import ErrorHandlingMethodView, check_accept_header_wrapper_flask, generate_http_error_flask, json_parameters, param_get, param_get_bool, response_headers, try_stream
+from rucio.web.rest.flaskapi.v1.common import ErrorHandlingMethodView, check_accept_header_wrapper_flask, generate_http_error_flask, json_parameters, json_parse, param_get, param_get_bool, response_headers, try_stream
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -1234,6 +1235,45 @@ class GlobalUsage(ErrorHandlingMethodView):
             return generate_http_error_flask(401, error)
 
 
+class AccountPermissions(ErrorHandlingMethodView):
+    @check_accept_header_wrapper_flask(['application/json'])
+    def post(self, account: str) -> Response:
+        """Verify an account has permissions"""
+        params: Union[dict, list] = json_parse(types=(dict, list))  # type: ignore - json_parse will raise an error on not dict|list.
+        vo = request.environ['vo']
+        result = []
+        try:
+            get_account_info(account, vo=vo)
+        except AccountNotFound as err:
+            return generate_http_error_flask(404, err)
+        except AccessDenied as err:
+            return generate_http_error_flask(401, err)
+
+        if not isinstance(params, list):
+            params = [{'action': param_get(params, 'action'), 'kwargs': param_get(params, 'kwargs', default={})}]
+        for p in params:
+            action = None
+            kwargs = {}
+            try:
+                action = p['action']
+                kwargs = p.get('kwargs', {})
+                r = has_permission(account, action, kwargs, vo=vo)
+                body = {'action': action, 'kwargs': kwargs, 'allowed': bool(r), 'unknown': False}
+                if r.message:
+                    body['message'] = r.message
+                result.append(body)
+            except (KeyError, TypeError, AttributeError) as err:
+                body = {
+                    'action': action,
+                    'kwargs': kwargs,
+                    'allowed': False,
+                    'unknown': True,
+                    'message': f'Argument err: {err}'}
+                result.append(body)
+
+        return jsonify(result)
+
+
 def blueprint(with_doc: bool = False) -> AuthenticatedBlueprint:
     bp = AuthenticatedBlueprint('accounts', __name__, url_prefix='/accounts')
 
@@ -1276,6 +1316,9 @@ def blueprint(with_doc: bool = False) -> AuthenticatedBlueprint:
         # rule without trailing slash needs to be added before rule with trailing slash
         bp.add_url_rule('', view_func=account_view, methods=[HTTPMethod.GET.value])
     bp.add_url_rule('/', view_func=account_view, methods=[HTTPMethod.GET.value])
+
+    permissions_view = AccountPermissions.as_view('account_permissions')
+    bp.add_url_rule('/<account>/permission/check', view_func=permissions_view, methods=[HTTPMethod.POST.value])
 
     bp.after_request(response_headers)
     return bp
