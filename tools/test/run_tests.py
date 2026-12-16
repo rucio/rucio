@@ -544,6 +544,7 @@ def run_with_httpd(
             '--file', 'etc/docker/dev/docker-compose.yml',
             '--file', compose_override_file.name,
             '--profile', rdbms,
+            '--profile', 'kafka',
         )
         compose_exec_args = ('docker', 'compose', '-p', project, *up_down_args, 'exec')
         try:
