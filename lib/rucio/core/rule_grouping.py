@@ -669,6 +669,7 @@ def __repair_stuck_locks_with_none_grouping(datasetfiles, locks, replicas, sourc
                     else:
                         locks_to_delete[lock.rse_id] = [lock]
                     rule.locks_stuck_cnt -= 1
+                    __set_replica_unavailable(replica=[replica for replica in replicas[(file["scope"], file["name"])] if replica.rse_id == lock.rse_id][0], session=session)
                     continue
                 # Check if the replica is AVAILABLE now
                 if [replica for replica in replicas[(file['scope'], file['name'])] if replica.state in [ReplicaState.AVAILABLE, ReplicaState.TEMPORARY_UNAVAILABLE] and replica.rse_id == lock.rse_id]:
@@ -785,6 +786,7 @@ def __repair_stuck_locks_with_all_grouping(datasetfiles, locks, replicas, source
                     else:
                         locks_to_delete[lock.rse_id] = [lock]
                     rule.locks_stuck_cnt -= 1
+                    __set_replica_unavailable(replica=[replica for replica in replicas[(file["scope"], file["name"])] if replica.rse_id == lock.rse_id][0], session=session)
                     continue
                 # Check if the replica is AVAILABLE now
                 if [replica for replica in replicas[(file['scope'], file['name'])] if replica.state in [ReplicaState.AVAILABLE, ReplicaState.TEMPORARY_UNAVAILABLE] and replica.rse_id == lock.rse_id]:
@@ -870,6 +872,7 @@ def __repair_stuck_locks_with_dataset_grouping(datasetfiles, locks, replicas, so
                     else:
                         locks_to_delete[lock.rse_id] = [lock]
                     rule.locks_stuck_cnt -= 1
+                    __set_replica_unavailable(replica=[replica for replica in replicas[(file["scope"], file["name"])] if replica.rse_id == lock.rse_id][0], session=session)
                     continue
                 # Check if the replica is AVAILABLE now
                 if [replica for replica in replicas[(file['scope'], file['name'])] if replica.state in [ReplicaState.AVAILABLE, ReplicaState.TEMPORARY_UNAVAILABLE] and replica.rse_id == lock.rse_id]:
