@@ -42,7 +42,7 @@ from rucio.common.cache import MemcacheRegion
 from rucio.common.config import config_get, config_get_bool
 from rucio.common.constants import DEFAULT_VO, RseAttr, SuspiciousAvailability
 from rucio.common.types import InternalAccount, InternalScope, IPDict, LFNDict, is_str_list
-from rucio.common.utils import add_url_query, chunks, clean_pfns, str_to_date
+from rucio.common.utils import add_url_query, chunks, clean_pfns, get_pfns_scheme, str_to_date
 from rucio.core.credential import get_signed_url
 from rucio.core.message import add_messages
 from rucio.core.monitor import MetricManager
@@ -553,11 +553,8 @@ def get_pfn_to_rse(
     se_condition = []
     dict_rse = {}
     cleaned_pfns = clean_pfns(pfns)
-    scheme = cleaned_pfns[0].split(':')[0] if cleaned_pfns else None
+    scheme = get_pfns_scheme(cleaned_pfns)
     for pfn in cleaned_pfns:
-        if pfn.split(':')[0] != scheme:
-            raise exception.InvalidType('The PFNs specified must have the same protocol')
-
         split_se = pfn.split('/')[2].split(':')
         storage_element = split_se[0]
 
@@ -729,7 +726,7 @@ def get_did_from_pfns(
         if unknown_replicas:
             raise Exception
     else:
-        scheme = 'srm'
+        scheme = get_pfns_scheme(pfns)
         dict_rse[rse_id] = pfns
     for rse_id in dict_rse:
         pfns = dict_rse[rse_id]
