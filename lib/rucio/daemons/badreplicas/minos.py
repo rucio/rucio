@@ -17,6 +17,7 @@ import logging
 import math
 import re
 import threading
+from collections import defaultdict
 from datetime import datetime
 from typing import TYPE_CHECKING, Any, Optional
 
@@ -29,7 +30,7 @@ from rucio.common.exception import DatabaseException, DataIdentifierNotFound, Re
 from rucio.common.logging import setup_logging
 from rucio.common.utils import chunks
 from rucio.core.did import get_metadata
-from rucio.core.replica import bulk_add_bad_replicas, bulk_delete_bad_pfns, declare_bad_file_replicas, get_bad_pfns, get_did_from_pfns, get_pfn_to_rse, get_replicas_state, update_replicas_states
+from rucio.core.replica import bulk_add_bad_replicas, bulk_delete_bad_pfns, declare_bad_file_replicas, get_bad_pfns, get_did_from_pfns, get_replicas_state, get_rse_to_pfns, update_replicas_states
 from rucio.core.rse import get_rse_name
 from rucio.daemons.common import run_daemon
 from rucio.db.sqla.constants import MYSQL_LOCK_WAIT_TIMEOUT_EXCEEDED, ORACLE_DEADLOCK_DETECTED_REGEX, ORACLE_RESOURCE_BUSY_REGEX, PSQL_PSYCOPG_LOCK_NOT_AVAILABLE_REGEX, BadFilesStatus, BadPFNStatus, ReplicaState
@@ -92,29 +93,23 @@ def __clean_unknown_replicas(
 
     :returns: Dictionary cleaned from unkwnon replicas
     """
-    schemes = {}
-    dict_rse = {}
+    scheme_to_pfns: dict[str, list] = defaultdict(list)
+    rse_to_scheme_to_pfns: dict[str, dict[str, list[str]]] = defaultdict(lambda: defaultdict(list))
     unknown_replicas = []
     # Splitting the PFNs by schemes
     for pfn in pfns:
         scheme = pfn.split(':')[0]
-        if scheme not in schemes:
-            schemes[scheme] = []
-        schemes[scheme].append(pfn)
-    for scheme in schemes:
-        _, tmp_dict_rse, tmp_unknown_replicas = get_pfn_to_rse(schemes[scheme], vo=vo)
-        for rse_id in tmp_dict_rse:
-            if rse_id not in dict_rse:
-                dict_rse[rse_id] = {}
-            if scheme not in dict_rse[rse_id]:
-                dict_rse[rse_id][scheme] = []
-            dict_rse[rse_id][scheme].extend(tmp_dict_rse[rse_id])
+        scheme_to_pfns[scheme].append(pfn)
+    for scheme, pfns in scheme_to_pfns.items():
+        _, rse_to_pfn, tmp_unknown_replicas = get_rse_to_pfns(pfns, vo=vo)
+        for rse_id, pfns in rse_to_pfn.items():
+            rse_to_scheme_to_pfns[rse_id][scheme].extend(pfns)
         unknown_replicas.extend(tmp_unknown_replicas.get('unknown', []))
     # The replicas in unknown_replicas do not exist, so we flush them from bad_pfns
     if unknown_replicas:
         logger(logging.INFO, 'The following replicas are unknown and will be removed : %s', str(unknown_replicas))
         bulk_delete_bad_pfns(pfns=unknown_replicas, session=None)
-    return dict_rse
+    return rse_to_scheme_to_pfns
 
 
 def __update_temporary_unavailable(

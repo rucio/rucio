@@ -509,31 +509,29 @@ def declare_bad_file_replicas(
     :param session: The database session in use.
     :returns: Dictionary {rse_id -> [replicas failed to declare with errors]}
     """
-    unknown_replicas: dict[str, list[str]] = {}
+    unknown_rse_to_pfns: dict[str, list[str]] = {}
     if replicas:
         type_ = type(replicas[0])
-        files_to_declare = {}
+        rse_to_pfns = defaultdict(list)
         scheme = None
         for replica in replicas:
             if not isinstance(replica, type_):
                 raise exception.InvalidType('Replicas must be specified either as a list of string or a list of dicts')
         if type_ is str:
-            scheme, files_to_declare, unknown_replicas = get_pfn_to_rse(replicas, vo=issuer.vo, session=session)
+            scheme, rse_to_pfns, unknown_rse_to_pfns = get_rse_to_pfns(replicas, vo=issuer.vo, session=session)
         else:
             for replica in replicas:
                 rse_id = replica['rse_id']  # type: ignore
-                files_to_declare.setdefault(rse_id, []).append(replica)
-        for rse_id in files_to_declare:
-            notdeclared = __declare_bad_file_replicas(files_to_declare[rse_id], rse_id, reason, issuer,
-                                                      status=status, scheme=scheme,
-                                                      force=force, session=session)
-            if notdeclared:
-                unknown_replicas[rse_id] = notdeclared
-    return unknown_replicas
+                rse_to_pfns[rse_id].append(replica)
+        for rse_id, pfns in rse_to_pfns.items():
+            unknown_pfns = __declare_bad_file_replicas(pfns, rse_id, reason, issuer, status=status, scheme=scheme, force=force, session=session)
+            if unknown_pfns:
+                unknown_rse_to_pfns[rse_id] = unknown_pfns
+    return unknown_rse_to_pfns
 
 
 @read_session
-def get_pfn_to_rse(
+def get_rse_to_pfns(
     pfns: "Iterable[str]",
     vo: str = DEFAULT_VO,
     *,
@@ -548,10 +546,10 @@ def get_pfn_to_rse(
 
     :returns: a tuple : scheme, {rse1 : [pfn1, pfn2, ...], rse2: [pfn3, pfn4, ...]}, {'unknown': [pfn5, pfn6, ...]}.
     """
-    unknown_replicas = {}
+    unknown_rse_to_pfns = defaultdict(list)
     storage_elements = []
     se_condition = []
-    dict_rse = {}
+    rse_to_pfns = defaultdict(list)
     cleaned_pfns = clean_pfns(pfns)
     scheme = get_pfns_scheme(cleaned_pfns)
     for pfn in cleaned_pfns:
@@ -577,11 +575,9 @@ def get_pfn_to_rse(
              models.RSE.staging_area == false())
     )
 
-    protocols = {}
+    protocols = defaultdict(list)
 
     for rse_id, protocol, hostname, port, prefix in session.execute(stmt).yield_per(10000):
-        if rse_id not in protocols:
-            protocols[rse_id] = []
         protocols[rse_id].append('%s://%s:%s%s' % (protocol, hostname, port, prefix))
         if '%s://%s%s' % (protocol, hostname, prefix) not in protocols[rse_id]:
             protocols[rse_id].append('%s://%s%s' % (protocol, hostname, prefix))
@@ -590,7 +586,7 @@ def get_pfn_to_rse(
         if hint:
             for pattern in protocols[hint]:
                 if pfn.find(pattern) > -1:
-                    dict_rse[hint].append(pfn)
+                    rse_to_pfns[hint].append(pfn)
         else:
             mult_rse_match = 0
             for rse_id in protocols:
@@ -601,14 +597,10 @@ def get_pfn_to_rse(
                             print('ERROR, multiple matches : %s at %s' % (pfn, rse_id))
                             raise exception.RucioException('ERROR, multiple matches : %s at %s' % (pfn, get_rse_name(rse_id=rse_id, session=session)))
                         hint = rse_id
-                        if hint not in dict_rse:
-                            dict_rse[hint] = []
-                        dict_rse[hint].append(pfn)
+                        rse_to_pfns[hint].append(pfn)
             if mult_rse_match == 0:
-                if 'unknown' not in unknown_replicas:
-                    unknown_replicas['unknown'] = []
-                unknown_replicas['unknown'].append(pfn)
-    return scheme, dict_rse, unknown_replicas
+                unknown_rse_to_pfns['unknown'].append(pfn)
+    return scheme, rse_to_pfns, unknown_rse_to_pfns
 
 
 @read_session
@@ -720,16 +712,14 @@ def get_did_from_pfns(
     :param session: The database session in use.
     :returns: A dictionary {pfn: {'scope': scope, 'name': name}}
     """
-    dict_rse = {}
     if not rse_id:
-        scheme, dict_rse, unknown_replicas = get_pfn_to_rse(pfns, vo=vo, session=session)
+        scheme, rse_to_pfns, unknown_replicas = get_rse_to_pfns(pfns, vo=vo, session=session)
         if unknown_replicas:
             raise Exception
     else:
         scheme = get_pfns_scheme(pfns)
-        dict_rse[rse_id] = pfns
-    for rse_id in dict_rse:
-        pfns = dict_rse[rse_id]
+        rse_to_pfns = {rse_id: pfns}
+    for rse_id, pfns in rse_to_pfns.items():
         rse_info = rsemgr.get_rse_info(rse_id=rse_id, session=session)
         pfndict = {}
         proto: RSEProtocol = rsemgr.create_protocol(rse_info, 'read', scheme=scheme)
