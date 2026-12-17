@@ -95,6 +95,9 @@ def redirect_to_last_known_url(cookie):
     :returns: redirect to last known path
     """
     requested_path = request.cookies.get('rucio-requested-path')
+    # set by the WebUI JavaScript, which URI-encodes cookie values (so it contains no '/')
+    if requested_path and '/' not in requested_path:
+        requested_path = unquote(requested_path)
     if not requested_path:
         requested_path = request.environ.get('REQUEST_URI')
     resp = add_cookies(make_response(redirect(requested_path, code=303)), cookie)
@@ -232,8 +235,7 @@ def finalize_auth(token, identity_type, cookie_dict_extra=None):
             accvalues += acc + " "
         accounts = accvalues[:-1]
 
-        cookie.extend([{'key': 'x-rucio-auth-token', 'value': quote(token)},
-                       {'key': 'x-rucio-auth-type', 'value': quote(identity_type)},
+        cookie.extend([{'key': 'x-rucio-auth-type', 'value': quote(identity_type)},
                        {'key': 'rucio-auth-token-created-at', 'value': str(int(time()))},
                        {'key': 'rucio-available-accounts', 'value': quote(accounts)},
                        {'key': 'rucio-account-attr', 'value': quote(dumps(attribs))},
@@ -243,7 +245,9 @@ def finalize_auth(token, identity_type, cookie_dict_extra=None):
         if cookie_dict_extra:
             for key, value in cookie_dict_extra.items():
                 cookie.append({'key': key, 'value': value})
-        return redirect_to_last_known_url(cookie)
+        response = redirect_to_last_known_url(cookie)
+        response.set_cookie('x-rucio-auth-token', value=quote(token), httponly=True)
+        return response
     except Exception:
         return render_template("problem.html", msg="It was not possible to validate and finalize your login with the provided token.")
 

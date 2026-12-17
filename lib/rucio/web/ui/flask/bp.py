@@ -14,6 +14,7 @@
 # limitations under the License.
 
 from typing import TYPE_CHECKING, cast
+from urllib.parse import quote
 
 from flask import Blueprint, make_response, render_template, request
 
@@ -39,8 +40,7 @@ def auth() -> 'ResponseReturnValue':
         if token:
             response = make_response()
             response.headers['X-Rucio-Auth-Token'] = token
-            print("auth()")
-            print(token)
+            response.set_cookie('x-rucio-auth-token', value=quote(token), httponly=True)
             return response
         else:
             return generate_http_error_flask(401, 'CannotAuthenticate', 'Cannot get token')
