@@ -4498,3 +4498,61 @@ def get_rse_coverage_of_dataset(
             result[rse_id] = total
 
     return result
+
+
+@transactional_session
+def refresh_replicas(
+    rse_id: str,
+    replicas: "Iterable[dict[str, Any]]",
+    *,
+    session: "Session"
+) -> bool:
+    """
+    Update the updated_at timestamp of the given replicas that are still in BEING_DELETED state on the RSE.
+
+    :param rse_id: The RSE containing the replicas to refresh.
+    :param replicas: The replicas to refresh, as dictionaries with at least scope and name.
+    :param session: The database session in use.
+
+    :returns: True, if successful, False otherwise.
+    """
+    values = [{'scope': replica['scope'], 'name': replica['name']} for replica in replicas]
+    if not values:
+        return True
+
+    tt_mngr = temp_table_mngr(session=session)
+    scope_name_temp_table = tt_mngr.create_scope_name_table()
+
+    try:
+        stmt = insert(
+            scope_name_temp_table
+        )
+        session.execute(stmt, values)
+
+        stmt = update(
+            models.RSEFileAssociation
+        ).prefix_with(
+            '/*+ INDEX(REPLICAS REPLICAS_PK) */', dialect='oracle'
+        ).where(
+            exists(select(1)
+                   .select_from(scope_name_temp_table)
+                   .where(
+                       and_(models.RSEFileAssociation.scope == scope_name_temp_table.scope,
+                            models.RSEFileAssociation.name == scope_name_temp_table.name,
+                            models.RSEFileAssociation.rse_id == rse_id)))
+        ).where(
+            models.RSEFileAssociation.state == ReplicaState.BEING_DELETED,
+        ).values({
+            models.RSEFileAssociation.updated_at: datetime.utcnow()
+        }).execution_options(
+            synchronize_session=False
+        )
+        session.execute(stmt)
+
+        # clean up temporary table
+        stmt = delete(scope_name_temp_table)
+        session.execute(stmt)
+
+    except DatabaseError:
+        return False
+    return True

@@ -33,7 +33,22 @@ from rucio.common.exception import AccessDenied, DatabaseException, DataIdentifi
 from rucio.common.utils import clean_pfns, generate_uuid, parse_response
 from rucio.core.config import set as cconfig_set
 from rucio.core.did import add_did, attach_dids, get_did, get_did_access_cnt, get_did_atime, list_files, set_status
-from rucio.core.replica import add_bad_dids, add_replica, add_replicas, delete_replicas, get_bad_pfns, get_replica, get_replica_atime, get_replicas_state, get_rse_coverage_of_dataset, list_replicas, set_tombstone, touch_replica, update_replica_state
+from rucio.core.replica import (
+    add_bad_dids,
+    add_replica,
+    add_replicas,
+    delete_replicas,
+    get_bad_pfns,
+    get_replica,
+    get_replica_atime,
+    get_replicas_state,
+    get_rse_coverage_of_dataset,
+    list_replicas,
+    refresh_replicas,
+    set_tombstone,
+    touch_replica,
+    update_replica_state,
+)
 from rucio.core.rse import add_protocol, add_rse_attribute, del_rse_attribute
 from rucio.daemons.badreplicas.minos import minos
 from rucio.daemons.badreplicas.minos_temporary_expiration import minos_tu_expiration
@@ -289,6 +304,21 @@ class TestReplicaCore:
         get_did(scope=mock_scope, name=tmp_dsn2)
 
         assert [f for f in list_files(scope=mock_scope, name=tmp_dsn2)] == []
+
+    def test_refresh_replicas(self, rse_factory, mock_scope, root_account):
+        """REPLICA (CORE): Refresh updated_at of replicas being deleted"""
+        _, rse_id = rse_factory.make_mock_rse()
+        being_deleted, available = [{'scope': mock_scope, 'name': did_name_generator('file'), 'bytes': 1, 'adler32': '0cc737eb'} for _ in range(2)]
+        add_replicas(rse_id=rse_id, files=[being_deleted, available], account=root_account, ignore_availability=True)
+        update_replica_state(rse_id, mock_scope, being_deleted['name'], ReplicaState.BEING_DELETED)
+        before = {f['name']: get_replica(rse_id, mock_scope, f['name'])['updated_at'] for f in (being_deleted, available)}
+
+        time.sleep(2)
+        assert refresh_replicas(rse_id=rse_id, replicas=[being_deleted, available]) is True
+
+        # Only the replica in BEING_DELETED state is refreshed
+        assert get_replica(rse_id, mock_scope, being_deleted['name'])['updated_at'] > before[being_deleted['name']]
+        assert get_replica(rse_id, mock_scope, available['name'])['updated_at'] == before[available['name']]
 
     def test_touch_replicas(self, rse_factory, mock_scope, root_account):
         """ REPLICA (CORE): Touch replicas accessed_at timestamp"""
