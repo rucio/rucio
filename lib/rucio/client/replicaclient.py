@@ -173,7 +173,8 @@ class ReplicaClient(BaseClient):
             nrandom: Optional[int] = None,
             resolve_archives: bool = True,
             resolve_parents: bool = False,
-            updated_after: Optional[Union[datetime, str]] = None
+            updated_after: Optional[Union[datetime, str]] = None,
+            top: Optional[int] = None,
         ) -> "Iterable[dict[str, Any]]":
         """
         List file replicas for a list of data identifiers (DIDs).
@@ -247,6 +248,9 @@ class ReplicaClient(BaseClient):
 
         if nrandom:
             data['nrandom'] = nrandom
+
+        if top:
+            data['top'] = top
 
         data['resolve_archives'] = resolve_archives
 

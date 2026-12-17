@@ -1348,3 +1348,28 @@ def test_cli_declare_bad_replicas_invalid_usage():
 
     args = ["--reason", "test", "--scope", "test", "--rse", "test", "--lfn", "foo", "bar"]
     run("Exactly one", args=args, expected_code=1)
+
+
+def test_replica_top_k(did_factory, rse_factory, mock_scope, replica_client):
+    "CLIENT(USER): List only a subset of replicas using the '--top' argument"
+    mock_rse, _ = rse_factory.make_posix_rse()
+    n = 3
+
+    did_name = did_factory.upload_test_file(rse_name=mock_rse, scope=mock_scope.external)['name']
+    for _ in range(2 * n):
+        rse, _ = rse_factory.make_posix_rse()
+        replica_client.add_replicas(rse=rse, files=[{'scope': mock_scope.external,
+                                                     'name': did_name,
+                                                     'bytes': 1,
+                                                     'adler32': '0cc737eb'}])
+
+    cmd = f"rucio replica list file {mock_scope}:{did_name} --pfns --top {n}"
+    exitcode, out, _ = execute_cli(cmd)
+    assert exitcode == 0
+    assert len(out.strip().split('\n')) == n
+
+    cmd = f"rucio replica list file {mock_scope}:{did_name} --top {n}"
+    exitcode, out, _ = execute_cli(cmd)
+    assert exitcode == 0
+    # Replica name is printed twice per row - in the DID name and replica name.
+    assert out.count(did_name) == 2 * n

@@ -527,3 +527,32 @@ def test_get_sorted_list_replicas_no_metalink(vo, rest_client, auth_token, proto
         initial_priorities = _extract_priorities(get_replicas())
         updated_priorities = _extract_priorities(get_replicas())
         assert initial_priorities != updated_priorities, "The replica list is not sorted according to the priorities."
+
+
+# TODO set it up with multiple sort algos
+def test_sort_with_top_k(vo, rest_client, auth_token, protocols_setup,
+                                        mock_geoip_db, mock_get_lat_long, mock_get_multi_cache_prefix, file_config_mock):
+    """Replicas: test sorting a few WANs via geoip."""
+
+    n = 2
+
+    data = {
+        'dids': [{'scope': f['scope'].external, 'name': f['name'], 'type': 'FILE'} for f in protocols_setup['files']],
+        'schemes': schemes,
+        'sort': 'geoip',
+        'top': n
+    }
+
+    response = rest_client.post(
+        '/replicas/list',
+        headers=headers(auth(auth_token), vohdr(vo)),
+        json=data
+    )
+    assert response.status_code == 200
+    replicas_response = response.get_data(as_text=True)
+    assert replicas_response
+
+    replicas = list(map(json.loads, filter(bool, map(str.strip, replicas_response.splitlines(keepends=False)))))
+    assert len(replicas) == 1
+    returned_pfns = replicas[0]['pfns']
+    assert len(returned_pfns) == n

@@ -67,6 +67,7 @@ def replica_list():
 @click.option("--sort", help="Replica sort algorithm. Available options: geoip (default), random")
 @click.option("--rses", "--rse-exp", "rses", help="The RSE filter expression")
 @click.option("--human", default=True, hidden=True)
+@click.option("--top", type=int, help="Limit the number of replicas returned after sorting.")
 @click.pass_context
 def list_(
     ctx: click.Context,
@@ -81,7 +82,8 @@ def list_(
     no_resolve_archives: bool,
     sort: Optional[Literal['geoip', 'random']],
     rses: Optional[str],
-    human: bool) -> None:
+    human: bool,
+    top: Optional[int]) -> None:
     """List the replicas of a DID and its PFNs. By default, only available replicas are shown."""
     if missing:
         all_states = True
@@ -111,7 +113,8 @@ def list_(
         metalink=metalink,
         client_location=detect_client_location(),
         sort=sort, domain=domain,
-        resolve_archives=not no_resolve_archives
+        resolve_archives=not no_resolve_archives,
+        top=top
     )
     resolved_rses = [rse["rse"] for rse in ctx.obj.client.list_rses(rse_expression=rses)]
 
