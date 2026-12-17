@@ -95,6 +95,9 @@ def redirect_to_last_known_url(cookie):
     :returns: redirect to last known path
     """
     requested_path = request.cookies.get('rucio-requested-path')
+    # set by the WebUI JavaScript, which URI-encodes cookie values (so it contains no '/')
+    if requested_path and '/' not in requested_path:
+        requested_path = unquote(requested_path)
     if not requested_path:
         requested_path = request.environ.get('REQUEST_URI')
     resp = add_cookies(make_response(redirect(requested_path, code=303)), cookie)
