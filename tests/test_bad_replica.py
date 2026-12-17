@@ -21,7 +21,7 @@ from rucio.client.rseclient import RSEClient
 from rucio.common.exception import InvalidType, ReplicaNotFound, RucioException, UnsupportedOperation
 from rucio.common.utils import clean_pfns, generate_uuid
 from rucio.core.did import delete_dids
-from rucio.core.replica import add_replicas, declare_bad_file_replicas, get_bad_pfns, get_bad_replicas_backlog, get_pfn_to_rse, get_replicas_state, list_bad_replicas, list_bad_replicas_status, list_replicas
+from rucio.core.replica import add_replicas, declare_bad_file_replicas, get_bad_pfns, get_bad_replicas_backlog, get_replicas_state, get_rse_to_pfns, list_bad_replicas, list_bad_replicas_status, list_replicas
 from rucio.daemons.badreplicas.minos import run as minos_run
 from rucio.daemons.badreplicas.minos_temporary_expiration import run as minos_temp_run
 from rucio.daemons.badreplicas.necromancer import REGION
@@ -430,8 +430,8 @@ def test_add_and_delete_bad_replicas(rse_factory, mock_scope, root_account, did_
         assert rep in list_deleted_rep
 
 
-def test_get_pfn_to_rse(rse_factory, rse_client, vo):
-    """ REPLICA (CORE): Test that get_pfn_to_rse is able to handle same scheme with different port"""
+def test_get_rse_to_pfns(rse_factory, rse_client, vo):
+    """ REPLICA (CORE): Test that get_rse_to_pfns is able to handle same scheme with different port"""
 
     # Adding replicas to deterministic RSE
     rse1, rse1_id = rse_factory.make_rse(scheme='file', protocol_impl='rucio.rse.protocols.posix.Default', vo=vo)
@@ -464,11 +464,19 @@ def test_get_pfn_to_rse(rse_factory, rse_client, vo):
     pfn_other_port = 'MOCK://get-pfn-to-rse:18/the/one/with/all/the/files/file1'
     pfn_non_existing_port = 'MOCK://get-pfn-to-rse:19/the/one/with/all/the/files/file1'
 
-    res = get_pfn_to_rse([pfn], vo=vo)
-    assert res == ('MOCK', {rse1_id: [pfn]}, {})
-    res = get_pfn_to_rse([pfn_no_port], vo=vo)
-    assert res == ('MOCK', {rse1_id: [pfn_no_port]}, {})
-    res = get_pfn_to_rse([pfn_other_port], vo=vo)
-    assert res == ('MOCK', {rse1_id: [pfn_other_port]}, {})
-    res = get_pfn_to_rse([pfn_non_existing_port], vo=vo)
-    assert res == ('MOCK', {}, {'unknown': [pfn_non_existing_port]})
+    scheme, rse_to_pfns, unknown_replicas = get_rse_to_pfns([pfn], vo=vo)
+    assert scheme == 'MOCK'
+    assert rse_to_pfns == {rse1_id: [pfn]}
+    assert unknown_replicas == {}
+    scheme, rse_to_pfns, unknown_replicas = get_rse_to_pfns([pfn_no_port], vo=vo)
+    assert scheme == "MOCK"
+    assert rse_to_pfns == {rse1_id: [pfn_no_port]}
+    assert unknown_replicas == {}
+    scheme, rse_to_pfns, unknown_replicas = get_rse_to_pfns([pfn_other_port], vo=vo)
+    assert scheme == "MOCK"
+    assert rse_to_pfns == {rse1_id: [pfn_other_port]}
+    assert unknown_replicas == {}
+    scheme, rse_to_pfns, unknown_replicas = get_rse_to_pfns([pfn_non_existing_port], vo=vo)
+    assert scheme == "MOCK"
+    assert rse_to_pfns == {}
+    assert unknown_replicas == {'unknown': [pfn_non_existing_port]}
