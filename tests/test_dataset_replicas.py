@@ -20,8 +20,8 @@ from rucio.client.didclient import DIDClient
 from rucio.client.replicaclient import ReplicaClient
 from rucio.client.ruleclient import RuleClient
 from rucio.common.exception import InvalidObject
-from rucio.core.did import add_dids, attach_dids
-from rucio.core.replica import add_replicas, delete_replicas, get_cleaned_updated_collection_replicas, list_datasets_per_rse, update_collection_replica
+from rucio.core.did import add_did, add_dids, attach_dids
+from rucio.core.replica import add_replicas, delete_replicas, get_cleaned_updated_collection_replicas, list_dataset_replicas, list_datasets_per_rse, update_collection_replica
 from rucio.core.rse import add_protocol, add_rse, del_rse, get_rse_id
 from rucio.db.sqla import constants, models
 from rucio.db.sqla.constants import ReplicaState
@@ -556,3 +556,37 @@ class TestDatasetReplicaUpdate:
         assert dataset_replica['available_bytes'] == len(files) * file_size
         assert dataset_replica['available_replicas_cnt'] == len(files)
         assert dataset_replica['state'] == ReplicaState.AVAILABLE
+
+
+def test_list_dataset_replicas_deep_file_in_several_archives(rse_factory, mock_scope, root_account):
+    """ REPLICA (CORE): A file held in several archives at one RSE counts its bytes once (#8968). """
+    rse, rse_id = rse_factory.make_mock_rse()
+    archives = [{'scope': mock_scope, 'name': '%s.zip' % did_name_generator('file'), 'type': 'FILE',
+                 'bytes': 1000 + i, 'adler32': 'deadbeef'} for i in range(2)]
+    add_replicas(rse_id=rse_id, files=archives, account=root_account)
+
+    member = {'scope': mock_scope, 'name': did_name_generator('file'), 'type': 'FILE',
+              'bytes': 100, 'adler32': '090c1483'}
+    dataset_name = did_name_generator('dataset')
+    add_did(scope=mock_scope, name=dataset_name, did_type=constants.DIDType.DATASET, account=root_account)
+
+    def deep_replica():
+        res = list(list_dataset_replicas(scope=mock_scope, name=dataset_name, deep=True))
+        assert len(res) == 1
+        return res[0]
+
+    # One archive holds the file
+    attach_dids(scope=mock_scope, name=archives[0]['name'], dids=[member], account=root_account)
+    attach_dids(scope=mock_scope, name=dataset_name, dids=[{'scope': mock_scope, 'name': member['name']}], account=root_account)
+    one = deep_replica()
+    assert one['rse_id'] == rse_id
+    assert (one['bytes'], one['length']) == (100, 1)
+    assert (one['available_bytes'], one['available_length']) == (100, 1)
+    assert one['state'] == ReplicaState.AVAILABLE
+
+    # A second archive at the same RSE holds the same file: nothing should change
+    attach_dids(scope=mock_scope, name=archives[1]['name'], dids=[member], account=root_account)
+    two = deep_replica()
+    assert (two['bytes'], two['length']) == (100, 1)
+    assert (two['available_bytes'], two['available_length']) == (100, 1)
+    assert two['state'] == ReplicaState.AVAILABLE
