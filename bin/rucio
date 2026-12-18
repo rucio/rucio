@@ -57,10 +57,9 @@ if __name__ == "__main__":
 
     multi_host_commands = config_get('client', 'multi_host_commands', raise_exception=False, default='')
     use_multi_host = False
-    if "--config" not in sys.argv:
-        for arg in sys.argv:
-            if arg in [x.strip() for x in multi_host_commands.split(',')]:
-                use_multi_host = True
+    for arg in sys.argv:
+        if arg in [x.strip() for x in multi_host_commands.split(',')]:
+            use_multi_host = True
 
     if use_multi_host:
         multi_host_servers = config_get_list('client', 'multi_host_servers')
