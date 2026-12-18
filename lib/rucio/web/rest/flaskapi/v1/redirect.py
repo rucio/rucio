@@ -19,10 +19,18 @@ from flask import Blueprint, Flask, redirect, request
 from werkzeug.datastructures import Headers
 
 from rucio.common.constants import HTTPMethod
-from rucio.common.exception import DataIdentifierNotFound, ReplicaNotFound, SortingAlgorithmNotSupported
+from rucio.common.exception import AccessDenied, DataIdentifierNotFound, ReplicaNotFound, SortingAlgorithmNotSupported
 from rucio.core.replica_sorter import sort_replicas
 from rucio.gateway.replica import filter_replicas_by_site, list_replicas
-from rucio.web.rest.flaskapi.v1.common import ErrorHandlingMethodView, check_accept_header_wrapper_flask, extract_vo, generate_http_error_flask, parse_scope_name, try_stream
+from rucio.web.rest.flaskapi.v1.common import (
+    ErrorHandlingMethodView,
+    check_accept_header_wrapper_flask,
+    extract_vo,
+    generate_http_error_flask,
+    parse_scope_name,
+    refuse_when_rbac_enabled,
+    try_stream,
+)
 
 if TYPE_CHECKING:
     from typing import Optional
@@ -133,7 +141,7 @@ class MetaLinkRedirector(ErrorHandlingMethodView):
         vo = extract_vo(request.headers)
 
         try:
-            replicas_iter = list_replicas(dids=dids, schemes=schemes, client_location=client_location, vo=vo)
+            replicas_iter = list_replicas(dids=dids, schemes=schemes, client_location=client_location, issuer=request.environ.get('issuer'), vo=vo)
             try:
                 first = next(replicas_iter)
             except StopIteration:
@@ -182,6 +190,8 @@ class MetaLinkRedirector(ErrorHandlingMethodView):
             return try_stream(generate(), content_type='application/metalink4+xml')
         except (DataIdentifierNotFound, ReplicaNotFound, SortingAlgorithmNotSupported) as error:
             return generate_http_error_flask(404, error, headers=headers)
+        except AccessDenied as error:
+            return generate_http_error_flask(403, error, headers=headers)
 
 
 class HeaderRedirector(ErrorHandlingMethodView):
@@ -301,6 +311,7 @@ class HeaderRedirector(ErrorHandlingMethodView):
                     dids=[{'scope': scope, 'name': name, 'type': 'FILE'}],
                     schemes=schemes,
                     client_location=client_location,
+                    issuer=request.environ.get('issuer'),
                     vo=vo
                 )
             )
@@ -345,10 +356,14 @@ class HeaderRedirector(ErrorHandlingMethodView):
             return 'no redirection possible - file does not exist', 404, headers
         except (ReplicaNotFound, SortingAlgorithmNotSupported) as error:
             return generate_http_error_flask(404, error, headers=headers)
+        except AccessDenied as error:
+            return generate_http_error_flask(403, error, headers=headers)
 
 
 def blueprint(with_doc=False):
     bp = Blueprint('redirect', __name__, url_prefix='/redirect')
+    # not authenticated, so that RBAC cannot tell what the client may read
+    bp.before_request(refuse_when_rbac_enabled('redirect'))
 
     metalink_redirector_view = MetaLinkRedirector.as_view('metalink_redirector')
     bp.add_url_rule('/<path:scope_name>/metalink', view_func=metalink_redirector_view, methods=[HTTPMethod.GET.value])
