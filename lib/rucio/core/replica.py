@@ -3350,7 +3350,8 @@ def list_dataset_replicas(
             sub_query_stmt.c.file_name,
             sub_query_stmt.c.rse_id,
             sub_query_stmt.c.rse,
-            func.sum(sub_query_stmt.c.file_bytes).label('file_bytes'),
+            # One row per archive holding the file: count the file's size once per RSE
+            func.max(sub_query_stmt.c.file_bytes).label('file_bytes'),
             func.min(sub_query_stmt.c.created_at).label('created_at'),
             func.max(sub_query_stmt.c.updated_at).label('updated_at'),
             func.max(sub_query_stmt.c.accessed_at).label('accessed_at')
