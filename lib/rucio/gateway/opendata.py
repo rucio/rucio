@@ -15,14 +15,16 @@
 import json
 from typing import TYPE_CHECKING, Any, Optional
 
+import rucio.core.permission
+import rucio.core.role
 import rucio.gateway.permission
 from rucio.common.constants import DEFAULT_VO
-from rucio.common.exception import AccessDenied
-from rucio.common.types import InternalScope
+from rucio.common.exception import AccessDenied, OpenDataDataIdentifierNotFound
+from rucio.common.types import InternalAccount, InternalScope
 from rucio.common.utils import gateway_update_return_dict
 from rucio.core import opendata
 from rucio.core.opendata import opendata_state_str_to_enum, validate_opendata_did_state
-from rucio.db.sqla.constants import DatabaseOperationType
+from rucio.db.sqla.constants import DatabaseOperationType, OpenDataDIDState
 from rucio.db.sqla.session import db_session
 
 if TYPE_CHECKING:
@@ -34,14 +36,21 @@ def list_opendata_dids(
         limit: Optional[int] = None,
         offset: Optional[int] = None,
         state: Optional["OPENDATA_DID_STATE_LITERAL"] = None,
-) -> dict[str, list[dict[str, Any]]]:
+        issuer: Optional[str] = None,
+        vo: str = DEFAULT_VO,
+) -> dict[str, Any]:
     """
     List Opendata DIDs from the Opendata catalog.
+
+    The public DIDs are listed to everyone. With RBAC, the other DIDs are listed only if the issuer may read them, and
+    the DIDs are paginated (`offset`, `limit`) and counted (`total`) once filtered.
 
     Parameters:
         limit: Maximum number of DIDs to return.
         offset: Number of DIDs to skip before starting to collect the result set.
         state: Filter DIDs by their state.
+        issuer: The account listing the DIDs, None for the public endpoint, which only lists the public DIDs.
+        vo: The VO of the issuer.
 
     Returns:
         A dictionary with a list of DIDs matching the criteria.
@@ -52,8 +61,19 @@ def list_opendata_dids(
         state = validate_opendata_did_state(state)
         state_enum = opendata_state_str_to_enum(state)
     with db_session(DatabaseOperationType.READ) as session:
-        result = opendata.list_opendata_dids(limit=limit, offset=offset, state=state_enum, session=session)
-    return result
+        internal_issuer = InternalAccount(issuer, vo=vo) if issuer is not None else None
+        if internal_issuer is None or state_enum == OpenDataDIDState.PUBLIC \
+                or not rucio.core.role.is_rbac_enabled():
+            return opendata.list_opendata_dids(limit=limit, offset=offset, state=state_enum, session=session)
+        can_access = rucio.core.permission.did_filter(internal_issuer, session=session)
+        dids = [did for did in opendata.list_opendata_dids(state=state_enum, session=session)['dids']
+                if did['state'] == OpenDataDIDState.PUBLIC or can_access(did['scope'], did['name'])]
+    start = offset or 0
+    return {
+        'total': len(dids),
+        'offset': start,
+        'dids': dids[start:None if limit is None else start + limit],
+    }
 
 
 def get_opendata_did(
@@ -66,10 +86,16 @@ def get_opendata_did(
         include_doi: bool = True,
         include_record_id: bool = True,
         include_download_urls: bool = False,
+        issuer: Optional[str] = None,
         vo: str = DEFAULT_VO,
 ) -> dict[str, Any]:
     """
     Retrieve a specific Opendata DID from the Opendata catalog.
+
+    A public DID is served to everyone, with all its files. Another DID is served to an issuer only if it may read it
+    (the 'get_did' action), with only the files it may read, as `list_files` lists them; the summary of its files still
+    covers them all, as the length and bytes of a collection do. Otherwise it is refused, in the same way whether it is
+    in the catalog or not, so that its presence there is not revealed.
 
     Parameters:
         scope: The scope of the DID.
@@ -80,6 +106,7 @@ def get_opendata_did(
         include_doi: Whether to include DOI information in the result.
         include_record_id: Whether to include the record ID in the result.
         include_download_urls: Whether to include download URLs in the result.
+        issuer: The account asking for the DID, None for the public endpoint, which only serves the public DIDs.
         vo: The virtual organization.
 
     Returns:
@@ -93,15 +120,30 @@ def get_opendata_did(
         state_enum = opendata_state_str_to_enum(state)
 
     with db_session(DatabaseOperationType.READ) as session:
-        result = opendata.get_opendata_did(scope=internal_scope,
-                                           name=name,
-                                           state=state_enum,
-                                           include_files=include_files,
-                                           include_metadata=include_metadata,
-                                           include_doi=include_doi,
-                                           include_record_id=include_record_id,
-                                           include_download_urls=include_download_urls,
-                                           session=session)
+        readable = True
+        if issuer is not None:
+            auth_result = rucio.gateway.permission.has_permission(issuer=issuer, vo=vo, action='get_did',
+                                                                  kwargs={'scope': scope, 'name': name}, session=session)
+            readable = auth_result.allowed
+            # an issuer which may not read the DID is only served it if it is public
+            if not readable and state_enum not in (None, OpenDataDIDState.PUBLIC):
+                raise AccessDenied(f'Account {issuer} can not read Opendata DID {scope}:{name}. {auth_result.message}')
+        try:
+            result = opendata.get_opendata_did(scope=internal_scope,
+                                               name=name,
+                                               state=state_enum if readable else OpenDataDIDState.PUBLIC,
+                                               include_files=include_files,
+                                               include_metadata=include_metadata,
+                                               include_doi=include_doi,
+                                               include_record_id=include_record_id,
+                                               include_download_urls=include_download_urls,
+                                               session=session)
+        except OpenDataDataIdentifierNotFound:
+            if readable:
+                raise
+            raise AccessDenied(f'Account {issuer} can not read Opendata DID {scope}:{name}.')
+        if issuer is not None and include_files and result['state'] != OpenDataDIDState.PUBLIC:
+            result['files'] = list(rucio.core.permission.filter_dids(result['files'], InternalAccount(issuer, vo=vo), session=session))
         return gateway_update_return_dict(result, session=session)
 
 
