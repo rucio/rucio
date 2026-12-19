@@ -818,6 +818,26 @@ def test_download_check_md5(rucio_client, rse_factory, mock_scope, download_clie
             download_client.download_dids([{'did': f"{mock_scope}:{filename}", 'base_dir': tmp_dir}])
 
 
+@pytest.mark.parametrize('checksum_name, checksum', [('adler32', '71D1082A'), ('md5', 'D97B2BFE50F943DE285480AF96A91978')])
+def test_download_uppercase_checksum(rucio_client, rse_factory, mock_scope, download_client, file_factory, vo, checksum_name, checksum):
+    """CLIENT(USER): Rucio download succeeds with an uppercase checksum"""
+    rse, _ = rse_factory.make_posix_rse()
+    local_file = file_factory.file_generator(data='checksum-case-probe-001\n')
+    filename = local_file.name
+    lfn = {'name': filename, 'scope': mock_scope.external, 'bytes': 24, checksum_name: checksum}
+    rucio_client.add_replicas(files=[lfn], rse=rse)
+    rse_settings = rsemgr.get_rse_info(rse=rse, vo=vo)
+    protocol = rsemgr.create_protocol(rse_settings, 'write')
+    protocol.connect()
+    pfn = list(protocol.lfns2pfns(lfn).values())[0]
+    protocol.put(filename, pfn, str(local_file.parent))
+    protocol.close()
+
+    with TemporaryDirectory() as tmp_dir:
+        download_client.download_dids([{'did': f"{mock_scope}:{filename}", 'base_dir': tmp_dir}])
+        assert os.path.exists(os.path.join(tmp_dir, mock_scope.external, filename))
+
+
 def test_download_dataset(download_client, rse_factory, did_factory):
     """CLIENT(USER): Rucio download dataset"""
     rse, _ = rse_factory.make_posix_rse()

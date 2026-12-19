@@ -732,7 +732,7 @@ class UploadClient:
             logger(logging.INFO, 'File DID already exists')
             logger(logging.DEBUG, 'local checksum: %s, remote checksum: %s' % (file['adler32'], meta['adler32']))
 
-            if str(meta['adler32']).lstrip('0') != str(file['adler32']).lstrip('0'):
+            if str(meta['adler32']).lstrip('0').lower() != str(file['adler32']).lstrip('0').lower():
                 logger(logging.ERROR,
                        'Local checksum %s does not match remote checksum %s' % (file['adler32'], meta['adler32']))
                 raise DataIdentifierAlreadyExists

@@ -610,6 +610,25 @@ def test_upload_adds_md5digest(file_factory, rse_factory, rucio_client, upload_c
     assert meta['md5'] == file_md5
 
 
+def test_upload_existing_did_uppercase_adler32(file_factory, rse_factory, rucio_client, upload_client, scope):
+    """CLIENT(USER): Rucio upload of an existing file with an uppercase adler32"""
+    rse1, _ = rse_factory.make_posix_rse()
+    rse2, _ = rse_factory.make_posix_rse()
+    local_file = file_factory.file_generator(data='checksum-case-probe-001\n')
+    file_name = os.path.basename(local_file)
+    rucio_client.add_replicas(rse=rse1, files=[{'scope': scope, 'name': file_name, 'bytes': 24, 'adler32': '71D1082A'}])
+
+    status = upload_client.upload([
+        {
+            "did_scope": scope,
+            "rse": rse2,
+            "did_name": file_name,
+            "path": local_file,
+        }
+    ])
+    assert status == 0
+
+
 def test_upload_recursive_preserve_structure(rse_factory, rucio_client, upload_client, scope):
     """CLIENT(USER): Upload and preserve folder structure"""
     rse, _ = rse_factory.make_posix_rse()
