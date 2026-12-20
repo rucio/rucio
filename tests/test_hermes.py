@@ -62,6 +62,8 @@ class MyListener:
             "table_content": [
                 ("hermes", "services_list", "influx,activemq,elastic,email"),
                 ("hermes", "elastic_endpoint", "http://elasticsearch:9200/ddm_events/_bulk?refresh=wait_for"),
+                ("hermes", "elastic_username", "elastic"),
+                ("hermes", "elastic_password", "rucio"),
                 ("hermes", "influxdb_endpoint", "http://influxdb:8086/api/v2/write?org=rucio&bucket=rucio"),
                 ("hermes", "influxdb_token", "mytoken"),
                 ("messaging-hermes", "destination", "/queue/events"),
@@ -79,6 +81,8 @@ class MyListener:
             "table_content": [
                 ("hermes", "services_list", "influx,activemq,elastic,email"),
                 ("hermes", "elastic_endpoint", "http://elasticsearch:9200/ddm_events/_bulk?refresh=wait_for"),
+                ("hermes", "elastic_username", "elastic"),
+                ("hermes", "elastic_password", "rucio"),
                 ("hermes", "influxdb_endpoint", "http://influxdb:8086/api/v2/write?org=rucio&bucket=rucio"),
                 ("hermes", "influxdb_token", "mytoken"),
                 ("messaging-hermes", "destination", "/queue/events"),
@@ -268,8 +272,11 @@ def test_hermes(core_config_mock, caches_mock, monkeypatch):
     assert service_dict["elastic"] == 0
     data = ' { "query": { "match_all": {} } }'
     headers = {"Content-Type": "application/json"}
+    elastic_username = config_get("hermes", "elastic_username")
+    elastic_password = config_get("hermes", "elastic_password")
     response = requests.post(
-        "http://elasticsearch:9200/_search?size=1000", data=data, headers=headers
+        "http://elasticsearch:9200/_search?size=1000", data=data, headers=headers,
+        auth=(elastic_username, elastic_password)
     )
     assert response.status_code == 200
     res = response.json()
