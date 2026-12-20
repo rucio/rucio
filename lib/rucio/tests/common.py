@@ -139,19 +139,26 @@ def is_elasticsearch_available(
         url: str = "http://elasticsearch:9200",
         timeout: float = 2.0,
         min_status: str = 'green',
+        user: Optional[str] = None,
+        password: Optional[str] = None,
 ) -> bool:
     """
     Return True when the Elasticsearch node is reachable **and**
     cluster health is at least `min_status` ('red'<'yellow'<'green').
 
+    The node has security enabled, so both probes authenticate; without
+    credentials every endpoint answers 401. `user`/`password` default to
+    the credentials of the development Elasticsearch container.
+
     1. GET /_cluster/health  → 200 + JSON["status"] meets threshold
     2. Fallback: HEAD /      → 200 (port open but health unknown)
     """
     _status_level = {"red": 1, "yellow": 2, "green": 3}
+    auth = (user or "elastic", password or "rucio")
 
     print(f"Checking Elasticsearch availability at {url}")
     try:
-        r = requests.get(f"{url}/_cluster/health", timeout=timeout)
+        r = requests.get(f"{url}/_cluster/health", timeout=timeout, auth=auth)
         print(f"Elasticsearch /_cluster/health responded with {r.status_code} and body: {r.text}")
         if r.status_code == 200:
             status = r.json().get("status")
@@ -166,7 +173,7 @@ def is_elasticsearch_available(
     # Very old nodes or boot‑strapping clusters: fall back to a simple HEAD /
     try:
         print(f"Falling back to HEAD request for Elasticsearch at {url}")
-        r = requests.head(url, timeout=timeout)
+        r = requests.head(url, timeout=timeout, auth=auth)
         print(f"Elasticsearch HEAD / responded with {r.status_code}")
         return r.status_code == 200
     except requests.RequestException as e:
@@ -174,7 +181,7 @@ def is_elasticsearch_available(
         return False
 
 
-skip_missing_elasticsearch_influxdb_in_env = pytest.mark.skipif(not (is_influxdb_available() and is_elasticsearch_available()), reason='influxdb is not available')
+skip_missing_elasticsearch_influxdb_in_env = pytest.mark.skipif(not (is_influxdb_available() and is_elasticsearch_available()), reason='influxdb or elasticsearch is not available')
 
 
 def get_long_vo() -> str:
