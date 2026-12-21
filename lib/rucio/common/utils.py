@@ -597,6 +597,18 @@ def clean_pfns(pfns: 'Iterable[str]') -> list[str]:
     return res
 
 
+def get_pfn_scheme(pfn: str) -> str:
+    return pfn.split(":")[0]
+
+
+def get_pfns_scheme(pfns: 'Iterable[str]') -> Optional[str]:
+    """Return the scheme shared by all PFNs, or None if there are none."""
+    schemes = {get_pfn_scheme(pfn) for pfn in pfns}
+    if len(schemes) > 1:
+        raise InvalidType(f'The PFNs specified must have the same protocol, got: {", ".join(sorted(schemes))}')
+    return next(iter(schemes), None)
+
+
 ScopeExtractionAlgorithmsT = TypeVar('ScopeExtractionAlgorithmsT', bound='ScopeExtractionAlgorithms')
 
 

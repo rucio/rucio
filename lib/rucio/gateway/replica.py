@@ -112,10 +112,10 @@ def declare_bad_file_replicas(
 
     with db_session(DatabaseOperationType.WRITE) as session:
         if as_pfns:
-            scheme, rses_for_replicas, unknowns = replica.get_pfn_to_rse(replicas, vo=vo, session=session)
+            scheme, rse_to_pfns, unknowns = replica.get_rse_to_pfns(replicas, vo=vo, session=session)
             if unknowns:
                 raise exception.ReplicaNotFound("Not all replicas found")
-            rse_ids_to_check = set(rses_for_replicas.keys())
+            rse_ids_to_check = set(rse_to_pfns.keys())
         else:
             # replicas is a list[dict] in this path,
             # but the static code analyzer does not see it due to as_pfns logic above,
