@@ -1296,7 +1296,7 @@ class DownloadClient:
                     skip_check = item.get('ignore_checksum', False)
                     rucio_checksum = 0 if skip_check else item.get('adler32')
                     local_checksum = 0 if skip_check else adler32(temp_file_path)
-                    if str(rucio_checksum).lstrip('0') == str(local_checksum).lstrip('0'):
+                    if str(rucio_checksum).lstrip('0').lower() == str(local_checksum).lstrip('0').lower():
                         item['clientState'] = FileDownloadState.DONE
                         trace['clientState'] = FileDownloadState.DONE
                         # remove .part ending
@@ -2018,13 +2018,13 @@ def _verify_checksum(
 
     if rucio_checksum and checksum_algo:
         local_checksum = checksum_algo(path)
-        return rucio_checksum == local_checksum, rucio_checksum, local_checksum
+        return rucio_checksum.lower() == local_checksum.lower(), rucio_checksum, local_checksum
 
     for checksum_name in GLOBALLY_SUPPORTED_CHECKSUMS:
         rucio_checksum = item.get(checksum_name)
         checksum_algo = CHECKSUM_ALGO_DICT.get(checksum_name)
         if rucio_checksum and checksum_algo:
             local_checksum = checksum_algo(path)
-            return rucio_checksum == local_checksum, rucio_checksum, local_checksum
+            return rucio_checksum.lower() == local_checksum.lower(), rucio_checksum, local_checksum
 
     return False, None, None

@@ -645,8 +645,8 @@ class Fts3TransferStatusReport(TransferStatusReport):
         """
         if (request and dst_file and (
                 dst_file.get('file_size') is not None and dst_file['file_size'] != request.get('bytes')
-                or dst_file.get('checksum_type', '').lower() == 'adler32' and dst_file.get('checksum_value') != request.get('adler32')
-                or dst_file.get('checksum_type', '').lower() == 'md5' and dst_file.get('checksum_value') != request.get('md5'))):
+                or dst_file.get('checksum_type', '').lower() == 'adler32' and str(dst_file.get('checksum_value')).lower() != str(request.get('adler32')).lower()
+                or dst_file.get('checksum_type', '').lower() == 'md5' and str(dst_file.get('checksum_value')).lower() != str(request.get('md5')).lower())):
             return True
         return False
 
@@ -659,8 +659,8 @@ class Fts3TransferStatusReport(TransferStatusReport):
         if (request and dst_file
                 and dst_file.get('file_size')
                 and dst_file.get('file_size') == request.get('bytes')
-                and (dst_file.get('checksum_type', '').lower() == 'adler32' and dst_file.get('checksum_value') == request.get('adler32')
-                     or dst_file.get('checksum_type', '').lower() == 'md5' and dst_file.get('checksum_value') == request.get('md5'))):
+                and (dst_file.get('checksum_type', '').lower() == 'adler32' and str(dst_file.get('checksum_value')).lower() == str(request.get('adler32')).lower()
+                     or dst_file.get('checksum_type', '').lower() == 'md5' and str(dst_file.get('checksum_value')).lower() == str(request.get('md5')).lower())):
             return True
         return False
 

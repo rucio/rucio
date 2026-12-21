@@ -51,7 +51,7 @@ from rucio.db.sqla import models
 from rucio.db.sqla.constants import DatabaseOperationType, LockState, ReplicaState, RequestState, RequestType, RSEType, RuleState
 from rucio.db.sqla.session import db_session
 from rucio.tests.common import skip_rse_tests_with_accounts
-from rucio.transfertool.fts3 import FTS3Transfertool
+from rucio.transfertool.fts3 import FTS3ApiTransferStatusReport, FTS3Transfertool
 from tests.mocks.mock_http_server import MockServer
 from tests.ruciopytest import NoParallelGroups
 
@@ -1322,6 +1322,21 @@ def test_file_exists_handled(overwrite_on_tape_topology, caches_mock):
         assert request['state'] == RequestState.DONE
         request = __wait_for_state_transition(dst_rse_id=rse3_id, **did2)
         assert request['state'] == RequestState.DONE
+
+
+def test_file_exists_handled_uppercase_checksum():
+    """
+    The existing destination file must be recognised as correct when the request checksum is in uppercase.
+    """
+    request = {'bytes': 24, 'adler32': '71D1082A'}
+    file_metadata = {
+        'dst_rse': 'MOCK',
+        'dst_type': 'TAPE',
+        'dst_file': {'file_size': 24, 'checksum_type': 'ADLER32', 'checksum_value': '71d1082a', 'file_on_tape': True},
+    }
+    reason = 'Destination file exists and overwrite is not enabled'
+    assert FTS3ApiTransferStatusReport._is_recoverable_fts_overwrite_error(request, reason, file_metadata)
+    assert not FTS3ApiTransferStatusReport._dst_file_set_and_file_corrupted(request, file_metadata['dst_file'])
 
 
 @skip_rse_tests_with_accounts
