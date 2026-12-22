@@ -144,6 +144,12 @@ class OpenDataPublicDIDsView(ErrorHandlingMethodView):
               enum: ['0', '1']
             required: false
             style: form
+          - name: X-Rucio-VO
+            in: header
+            description: "Optional virtual organization. Defaults to the default VO."
+            schema:
+              type: string
+            required: false
         responses:
           200:
             description: "Public Open Data DID information, including publication identifiers grouped by portal URL. File information is optional."

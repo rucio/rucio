@@ -25,7 +25,7 @@ from sqlalchemy import delete, inspect, select
 from sqlalchemy.exc import IntegrityError
 
 from rucio.common.config import config_add_section, config_get, config_get_bool, config_has_section, config_remove_option, config_set
-from rucio.common.constants import OPENDATA_DID_STATE_LITERAL
+from rucio.common.constants import DEFAULT_VO, OPENDATA_DID_STATE_LITERAL
 from rucio.common.exception import (
     AccessDenied,
     DataIdentifierNotFound,
@@ -47,7 +47,7 @@ from rucio.db.sqla.constants import DIDType, OpenDataDIDState
 from rucio.db.sqla.session import get_session
 from rucio.db.sqla.util import json_implemented
 from rucio.gateway import opendata as gateway_opendata
-from rucio.tests.common import auth, did_name_generator, headers, with_each_cli_renderer
+from rucio.tests.common import auth, did_name_generator, headers, vohdr, with_each_cli_renderer
 from rucio.tests.common_server import cleanup_db_deps
 
 skip_unsupported_json = pytest.mark.skipif(
@@ -1500,13 +1500,14 @@ class TestOpenDataAPI:
         assert response.status_code == 200, f"Expected 200 OK, got {response.status_code}"
 
     def test_opendata_public_api_identifiers_and_visibility(
-            self, rest_client, auth_token, root_account, mock_scope,
+            self, rest_client, auth_token, root_account, mock_scope, long_vo,
             opendata_db_cleanup, db_write_session, doi_factory):
         """Only PUBLIC datasets expose their publication identifiers anonymously."""
         draft_name = did_name_generator(did_type='dataset')
         published_name = did_name_generator(did_type='dataset')
         names = (draft_name, published_name)
         request_headers = headers(auth(auth_token))
+        public_headers = headers(vohdr(long_vo))
         portal_url = 'https://opendata.cern.ch'
         draft_doi = doi_factory()
         published_doi = doi_factory()
@@ -1540,7 +1541,7 @@ class TestOpenDataAPI:
 
             # DRAFT publication identifiers must not be accessible anonymously.
             for url in (draft_public_url, f'{draft_public_url}?state=draft'):
-                response = rest_client.get(url)
+                response = rest_client.get(url, headers=public_headers)
                 assert response.status_code == 404
 
             set_status(scope=mock_scope, name=published_name, open=False)
@@ -1551,8 +1552,13 @@ class TestOpenDataAPI:
             )
             assert response.status_code == 200
 
-            # No authentication token is provided to these requests.
-            response = rest_client.get(published_public_url)
+            # Without X-Rucio-VO, public requests use the default VO.
+            if long_vo != DEFAULT_VO:
+                response = rest_client.get(published_public_url)
+                assert response.status_code == 404
+
+            # No authentication token is provided; only the VO is specified.
+            response = rest_client.get(published_public_url, headers=public_headers)
             assert response.status_code == 200
             assert response.json['state'] == 'PUBLIC'
             assert 'doi' not in response.json
@@ -1570,7 +1576,10 @@ class TestOpenDataAPI:
             }
 
             # The caller cannot override the PUBLIC filter with a query argument.
-            response = rest_client.get(f'{published_public_url}?state=draft')
+            response = rest_client.get(
+                f'{published_public_url}?state=draft',
+                headers=public_headers,
+            )
             assert response.status_code == 200
             assert response.json['state'] == 'PUBLIC'
 
@@ -1589,7 +1598,7 @@ class TestOpenDataAPI:
             assert response.status_code == 200
 
             for url in (published_public_url, f'{published_public_url}?state=draft'):
-                response = rest_client.get(url)
+                response = rest_client.get(url, headers=public_headers)
                 assert response.status_code == 404
 
             response = rest_client.get(self.api_endpoint_public)

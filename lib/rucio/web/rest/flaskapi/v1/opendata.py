@@ -30,6 +30,7 @@ from rucio.web.rest.flaskapi.authenticated_bp import AuthenticatedBlueprint
 from rucio.web.rest.flaskapi.v1.common import (
     ErrorHandlingMethodView,
     check_accept_header_wrapper_flask,
+    extract_vo,
     generate_http_error_flask,
     json_parameters,
     param_get,
@@ -152,7 +153,7 @@ class OpenDataDIDsView(ErrorHandlingMethodView):
         Helper function to get Open Data DID information. To be used by both authenticated and unauthenticated views.
         """
         try:
-            vo = request.environ.get("vo", DEFAULT_VO) if not public else DEFAULT_VO
+            vo = request.environ.get("vo", DEFAULT_VO) if not public else extract_vo(request.headers)
             state = request.args.get("state", default=None) if not public else "public"
             if state is not None:
                 state = validate_opendata_did_state(state)
