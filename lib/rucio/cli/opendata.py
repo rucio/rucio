@@ -26,6 +26,7 @@ from rucio.common.utils import extract_scope
 if TYPE_CHECKING:
     from click import Context
 
+    from rucio.client.opendataclient import OpenDataClient
     from rucio.common.constants import OPENDATA_DID_STATE_LITERAL
 
 
@@ -181,7 +182,7 @@ def opendata_record() -> None:
     """Manage OpenData publication records associated with datasets."""
 
 
-def _check_record_meta(meta: Any) -> None:
+def _check_record_meta(meta: object) -> None:
     if meta is not None and not isinstance(meta, dict):
         raise click.UsageError("--meta must be a JSON object.")
 
@@ -218,7 +219,7 @@ def add_opendata_portal_record(ctx: "Context", did: str, url: str, doi: Optional
 
 
 def _resolve_portal_record_uuid(
-        *, client: Any, scope: str, name: str,
+        *, client: "OpenDataClient", scope: str, name: str,
         record_uuid: Optional[str], match_doi: Optional[str],
         match_record_id: Optional[int], match_url: Optional[str]) -> str:
     """Resolve one publication using UUID, DOI, or (portal URL, RecordID)."""

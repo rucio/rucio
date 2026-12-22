@@ -244,7 +244,7 @@ class OpenDataClient(BaseClient):
         """Create a publication record with at least a DOI or RecordID."""
         path = '/'.join([self.opendata_private_dids_base_url, quote_plus(scope), quote_plus(name), 'records'])
         endpoint = build_url(self.get_opendata_host(public=False), path=path)
-        data = {'url': url}
+        data: dict[str, Any] = {'url': url}
         if doi is not None:
             data['doi'] = doi
         if record_id is not None:

@@ -654,7 +654,7 @@ def __add_files_to_dataset(
         session.flush()
 
         if parent_did.is_opendata and files_to_add:
-            stmt = update(
+            update_stmt = update(
                 models.DataIdentifier
             ).where(
                 models.DataIdentifier.did_type == DIDType.FILE,
@@ -669,7 +669,7 @@ def __add_files_to_dataset(
             ).execution_options(
                 synchronize_session=False
             )
-            session.execute(stmt)
+            session.execute(update_stmt)
 
         return files_to_add
     except IntegrityError as error:
@@ -1352,7 +1352,7 @@ def detach_dids(
                 )
             )
 
-            stmt = update(
+            update_stmt = update(
                 models.DataIdentifier
             ).where(
                 models.DataIdentifier.scope == child_scope,
@@ -1363,7 +1363,7 @@ def detach_dids(
             ).execution_options(
                 synchronize_session=False
             )
-            session.execute(stmt)
+            session.execute(update_stmt)
 
         # Archive contents
         # If reattach happens, merge the latest due to primary key constraint

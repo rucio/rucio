@@ -1027,10 +1027,10 @@ def update_opendata_state(
 
 def _validate_opendata_portal_record(
         *,
-        url: str,
-        doi: Optional[str],
-        record_id: Optional[int],
-        meta: Optional[dict],
+        url: object,
+        doi: object,
+        record_id: object,
+        meta: object,
 ) -> dict[str, Any]:
     """
     Validate and normalize the fields of an external OpenData portal record.
@@ -1234,13 +1234,13 @@ def _raise_opendata_portal_record_integrity_error(
     """
     message = str(error).upper()
 
-    if (
+    if doi is not None and (
             'OPENDATA_RECORDS_DOI_UQ' in message
             or 'DIDS_OPENDATA_RECORDS.DOI' in message
     ):
         raise exception.OpenDataDuplicateDOI(doi=doi) from error
 
-    if (
+    if record_id is not None and (
             'OPENDATA_RECORDS_URL_REC_UQ' in message
             or (
                 'DIDS_OPENDATA_RECORDS.URL' in message
@@ -1489,10 +1489,10 @@ def update_opendata_portal_record(
         scope: 'InternalScope',
         name: str,
         record_uuid: str,
-        url: Any = _PORTAL_RECORD_UNSET,
-        doi: Any = _PORTAL_RECORD_UNSET,
-        record_id: Any = _PORTAL_RECORD_UNSET,
-        meta: Any = _PORTAL_RECORD_UNSET,
+        url: object = _PORTAL_RECORD_UNSET,
+        doi: object = _PORTAL_RECORD_UNSET,
+        record_id: object = _PORTAL_RECORD_UNSET,
+        meta: object = _PORTAL_RECORD_UNSET,
         session: 'Session',
 ) -> dict[str, Any]:
     """

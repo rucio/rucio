@@ -320,10 +320,10 @@ def update_opendata_portal_record(
         name: str,
         record_uuid: str,
         issuer: str,
-        url: Any = _PORTAL_RECORD_UNSET,
-        doi: Any = _PORTAL_RECORD_UNSET,
-        record_id: Any = _PORTAL_RECORD_UNSET,
-        meta: Any = _PORTAL_RECORD_UNSET,
+        url: object = _PORTAL_RECORD_UNSET,
+        doi: object = _PORTAL_RECORD_UNSET,
+        record_id: object = _PORTAL_RECORD_UNSET,
+        meta: object = _PORTAL_RECORD_UNSET,
         vo: str = DEFAULT_VO,
 ) -> dict[str, Any]:
     """Update selected publication fields; omitted fields remain unchanged."""
