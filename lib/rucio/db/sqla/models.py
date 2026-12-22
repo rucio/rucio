@@ -16,7 +16,7 @@ import uuid
 from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Any, Optional, Union
 
-from sqlalchemy import BigInteger, Boolean, DateTime, Enum, Float, Integer, SmallInteger, String, Text, UniqueConstraint, event
+from sqlalchemy import BigInteger, Boolean, DateTime, Enum, Float, Integer, SmallInteger, String, Text, UniqueConstraint, event, text
 from sqlalchemy.engine import Engine
 from sqlalchemy.ext.compiler import compiles
 from sqlalchemy.ext.declarative import declared_attr
@@ -55,7 +55,7 @@ from rucio.db.sqla.constants import (
     SubscriptionState,
 )
 from rucio.db.sqla.session import BASE
-from rucio.db.sqla.types import GUID, JSON, BooleanString, InternalAccountString, InternalScopeString
+from rucio.db.sqla.types import GUID, JSON, BooleanString, InternalAccountString, InternalScopeString, OpenDataPortalRecordJSON
 
 if TYPE_CHECKING:
     from sqlalchemy.engine.base import Connection
@@ -486,63 +486,59 @@ class OpenDataDid(BASE, ModelBase):
     )
 
 
-class OpenDataDOI(BASE, ModelBase):
-    """Mapping between OpenData DIDs and DOIs"""
-    __tablename__ = 'dids_opendata_doi'
+class OpenDataPortalRecord(BASE, ModelBase):
+    """External Open Data portal record associated with a dataset DID."""
 
-    scope: Mapped[InternalScope] = mapped_column(InternalScopeString(common_schema.get_schema_value('SCOPE_LENGTH')))
-    name: Mapped[str] = mapped_column(String(common_schema.get_schema_value('NAME_LENGTH')))
-    doi: Mapped[str] = mapped_column(String(255), unique=True)
+    __tablename__ = 'dids_opendata_records'
 
-    __table_args__ = (
-        PrimaryKeyConstraint('scope', 'name', name='OPENDATA_DOI_PK'),
-        ForeignKeyConstraint(
-            ['scope', 'name'],
-            ['dids_opendata.scope', 'dids_opendata.name'],
-            name='OPENDATA_DOI_FK',
-        ),
-        # Not working on all DB, we add the constraint on insert
-        # CheckConstraint("doi ~* '^10\\.[0-9]{4,9}/[-._;()/:A-Z0-9]+$'", name='OPENDATA_DOI_FORMAT_CHK'),
-        Index('OPENDATA_DOI_UPDATED_AT_IDX', 'updated_at'),
-        Index('OPENDATA_DOI_CREATED_AT_IDX', 'created_at'),
+    id: Mapped[str] = mapped_column(
+        GUID(), default=utils.generate_uuid
     )
-
-
-class OpenDataRecord(BASE, ModelBase):
-    """Mapping between OpenData DIDs and Open Data Portal Record IDs"""
-    __tablename__ = 'dids_opendata_record'
-
-    scope: Mapped[InternalScope] = mapped_column(InternalScopeString(common_schema.get_schema_value('SCOPE_LENGTH')))
-    name: Mapped[str] = mapped_column(String(common_schema.get_schema_value('NAME_LENGTH')))
-    record_id: Mapped[int] = mapped_column(Integer(), unique=True)
-
-    __table_args__ = (
-        PrimaryKeyConstraint('scope', 'name', name='OPENDATA_RECORD_PK'),
-        ForeignKeyConstraint(
-            ['scope', 'name'],
-            ['dids_opendata.scope', 'dids_opendata.name'],
-            name='OPENDATA_RECORD_FK',
-        ),
-        Index('OPENDATA_RECORD_UPDATED_AT_IDX', 'updated_at'),
-        Index('OPENDATA_RECORD_CREATED_AT_IDX', 'created_at'),
+    scope: Mapped[InternalScope] = mapped_column(
+        InternalScopeString(common_schema.get_schema_value('SCOPE_LENGTH'))
     )
-
-
-class OpenDataMeta(BASE, ModelBase):
-    """Mapping between OpenData DIDs and DOIs"""
-    __tablename__ = 'dids_opendata_meta'
-
-    scope: Mapped[InternalScope] = mapped_column(InternalScopeString(common_schema.get_schema_value('SCOPE_LENGTH')))
-    name: Mapped[str] = mapped_column(String(common_schema.get_schema_value('NAME_LENGTH')))
-    meta = mapped_column(JSON(), nullable=False)
+    name: Mapped[str] = mapped_column(
+        String(common_schema.get_schema_value('NAME_LENGTH'))
+    )
+    url: Mapped[str] = mapped_column(String(255), nullable=False)
+    doi: Mapped[Optional[str]] = mapped_column(String(255))
+    record_id: Mapped[Optional[int]] = mapped_column(Integer)
+    meta: Mapped[Optional[dict[str, Any]]] = mapped_column(OpenDataPortalRecordJSON())
 
     __table_args__ = (
-        PrimaryKeyConstraint('scope', 'name', name='OPENDATA_META_PK'),
+        PrimaryKeyConstraint('id', name='DIDS_OPENDATA_RECORDS_PK'),
         ForeignKeyConstraint(
             ['scope', 'name'],
             ['dids_opendata.scope', 'dids_opendata.name'],
-            name='OPENDATA_META_FK',
+            name='OPENDATA_RECORDS_DID_FK',
         ),
+        UniqueConstraint('doi', name='OPENDATA_RECORDS_DOI_UQ'),
+        # Oracle treats partially NULL composite unique keys differently.
+        # Use a function-based index to allow multiple DOI-only records.
+        UniqueConstraint(
+            'url', 'record_id',
+            name='OPENDATA_RECORDS_URL_REC_UQ',
+        ).ddl_if(dialect=('postgresql', 'mysql', 'mariadb', 'sqlite')),
+        Index(
+            'OPENDATA_RECORDS_URL_REC_UQ',
+            text('CASE WHEN record_id IS NOT NULL THEN url END'),
+            text('record_id'),
+            unique=True,
+        ).ddl_if(dialect='oracle'),
+        CheckConstraint(
+            'doi IS NOT NULL OR record_id IS NOT NULL',
+            name='OPENDATA_RECORDS_ID_CHK',
+        ),
+        CheckConstraint(
+            'CREATED_AT IS NOT NULL',
+            name='OPENDATA_RECORDS_CREATED_NN',
+        ),
+        CheckConstraint(
+            'UPDATED_AT IS NOT NULL',
+            name='OPENDATA_RECORDS_UPDATED_NN',
+        ),
+        Index('OPENDATA_RECORDS_SC_NM_IDX', 'scope', 'name'),
+        {'mysql_engine': 'InnoDB'},
     )
 
 

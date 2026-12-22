@@ -80,7 +80,7 @@ class OpenDataPublicView(ErrorHandlingMethodView):
                             type: string
                           state:
                             type: string
-                            enum: [DRAFT, PUBLIC, SUSPENDED]
+                            enum: [PUBLIC]
                           created_at:
                             type: string
                           updated_at:
@@ -109,7 +109,7 @@ class OpenDataPublicDIDsView(ErrorHandlingMethodView):
         """
         ---
         summary: Get Open Data DID Information for public Open Data DIDs
-        description: "Retrieves detailed information about a public Open Data DID without requiring a Rucio authentication token. Supports optional query parameters to control the inclusion of files, metadata, and DOI information."
+        description: "Retrieves information about a PUBLIC Open Data DID without requiring authentication, including external publication identifiers grouped by portal URL."
         tags:
           - Open Data Public
         security: []
@@ -136,30 +136,6 @@ class OpenDataPublicDIDsView(ErrorHandlingMethodView):
               enum: ['0', '1']
             required: false
             style: form
-          - name: meta
-            in: query
-            description: "Whether to include metadata. '1' to include, '0' to exclude. Default is '0'."
-            schema:
-              type: string
-              enum: ['0', '1']
-            required: false
-            style: form
-          - name: doi
-            in: query
-            description: "Whether to include the Digital Object Identifier (DOI). '1' to include, '0' to exclude. Default is '1'."
-            schema:
-              type: string
-              enum: ['0', '1']
-            required: false
-            style: form
-          - name: record_id
-            in: query
-            description: "Whether to include the record ID. '1' to include, '0' to exclude. Default is '1'."
-            schema:
-              type: string
-              enum: ['0', '1']
-            required: false
-            style: form
           - name: download_urls
             in: query
             description: "Whether to include download URLs for the files. '1' to include, '0' to exclude. Default is '0'."
@@ -168,9 +144,15 @@ class OpenDataPublicDIDsView(ErrorHandlingMethodView):
               enum: ['0', '1']
             required: false
             style: form
+          - name: X-Rucio-VO
+            in: header
+            description: "Optional virtual organization. Defaults to the default VO."
+            schema:
+              type: string
+            required: false
         responses:
           200:
-            description: "Successful retrieval of Open Data DID information. Additional fields are included depending on the query parameters."
+            description: "Public Open Data DID information, including publication identifiers grouped by portal URL. File information is optional."
             content:
               application/json:
                 schema:
@@ -181,6 +163,7 @@ class OpenDataPublicDIDsView(ErrorHandlingMethodView):
                     - state
                     - created_at
                     - updated_at
+                    - identifiers
                   properties:
                     scope:
                       type: string
@@ -188,24 +171,40 @@ class OpenDataPublicDIDsView(ErrorHandlingMethodView):
                       type: string
                     state:
                       type: string
-                      enum: [DRAFT, PUBLIC, SUSPENDED]
+                      enum: [PUBLIC]
                     created_at:
                       type: string
                     updated_at:
                       type: string
-                    doi:
-                      type: string
-                      nullable: true
-                    record_id:
-                      type: integer
-                      nullable: true
+                    identifiers:
+                      type: array
+                      description: "External publication identifiers grouped by portal URL."
+                      items:
+                        type: object
+                        properties:
+                          url:
+                            type: string
+                          records:
+                            type: array
+                            items:
+                              type: object
+                              properties:
+                                id:
+                                  type: string
+                                  format: uuid
+                                doi:
+                                  type: string
+                                  nullable: true
+                                record_id:
+                                  type: integer
+                                  nullable: true
+                                meta:
+                                  type: object
+                                  nullable: true
+                                  additionalProperties: true
                     rule:
                       type: string
                       nullable: true
-                    meta:
-                      type: object
-                      description: "Included when meta=1."
-                      additionalProperties: true
                     files:
                       type: array
                       description: "Included when files=1."
@@ -251,30 +250,39 @@ class OpenDataPublicDIDsView(ErrorHandlingMethodView):
                           type: number
                 examples:
                   default:
-                    summary: "Default response"
+                    summary: "Default response without publication records"
                     value:
                       scope: demo
                       name: demo-1
                       state: PUBLIC
                       created_at: "Mon, 19 Oct 2026 09:00:00 UTC"
                       updated_at: "Mon, 19 Oct 2026 10:00:00 UTC"
-                      doi: null
-                      record_id: null
+                      identifiers: []
                       rule: null
-                  with_files_and_metadata:
-                    summary: "Response with files and metadata"
-                    description: "Example response when files=1 and meta=1."
+                  with_publications_and_files:
+                    summary: "Response with publication records and files"
+                    description: "Example with external publications and files=1."
                     value:
                       scope: demo
                       name: demo-1
                       state: PUBLIC
                       created_at: "Mon, 19 Oct 2026 09:00:00 UTC"
                       updated_at: "Mon, 19 Oct 2026 10:00:00 UTC"
-                      doi: null
-                      record_id: null
+                      identifiers:
+                        - url: "https://opendata.cern.ch"
+                          records:
+                            - id: "9b223b9c-6e9a-4b9e-8b5a-8d85caa1a191"
+                              doi: "10.1234/abcd.efgh"
+                              record_id: 123456
+                              meta:
+                                title: "Example Open Data dataset"
+                        - url: "https://data.example.org"
+                          records:
+                            - id: "67f7de8a-0f47-4714-a96a-b3104aaf8036"
+                              doi: null
+                              record_id: 789
+                              meta: null
                       rule: null
-                      meta:
-                        title: "Example Open Data dataset"
                       files:
                         - scope: demo
                           name: example.root
