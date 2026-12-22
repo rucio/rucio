@@ -486,48 +486,6 @@ class OpenDataDid(BASE, ModelBase):
     )
 
 
-class OpenDataDOI(BASE, ModelBase):
-    """Mapping between OpenData DIDs and DOIs"""
-    __tablename__ = 'dids_opendata_doi'
-
-    scope: Mapped[InternalScope] = mapped_column(InternalScopeString(common_schema.get_schema_value('SCOPE_LENGTH')))
-    name: Mapped[str] = mapped_column(String(common_schema.get_schema_value('NAME_LENGTH')))
-    doi: Mapped[str] = mapped_column(String(255), unique=True)
-
-    __table_args__ = (
-        PrimaryKeyConstraint('scope', 'name', name='OPENDATA_DOI_PK'),
-        ForeignKeyConstraint(
-            ['scope', 'name'],
-            ['dids_opendata.scope', 'dids_opendata.name'],
-            name='OPENDATA_DOI_FK',
-        ),
-        # Not working on all DB, we add the constraint on insert
-        # CheckConstraint("doi ~* '^10\\.[0-9]{4,9}/[-._;()/:A-Z0-9]+$'", name='OPENDATA_DOI_FORMAT_CHK'),
-        Index('OPENDATA_DOI_UPDATED_AT_IDX', 'updated_at'),
-        Index('OPENDATA_DOI_CREATED_AT_IDX', 'created_at'),
-    )
-
-
-class OpenDataRecord(BASE, ModelBase):
-    """Mapping between OpenData DIDs and Open Data Portal Record IDs"""
-    __tablename__ = 'dids_opendata_record'
-
-    scope: Mapped[InternalScope] = mapped_column(InternalScopeString(common_schema.get_schema_value('SCOPE_LENGTH')))
-    name: Mapped[str] = mapped_column(String(common_schema.get_schema_value('NAME_LENGTH')))
-    record_id: Mapped[int] = mapped_column(Integer(), unique=True)
-
-    __table_args__ = (
-        PrimaryKeyConstraint('scope', 'name', name='OPENDATA_RECORD_PK'),
-        ForeignKeyConstraint(
-            ['scope', 'name'],
-            ['dids_opendata.scope', 'dids_opendata.name'],
-            name='OPENDATA_RECORD_FK',
-        ),
-        Index('OPENDATA_RECORD_UPDATED_AT_IDX', 'updated_at'),
-        Index('OPENDATA_RECORD_CREATED_AT_IDX', 'created_at'),
-    )
-
-
 class OpenDataPortalRecord(BASE, ModelBase):
     """External Open Data portal record associated with a dataset DID."""
 
@@ -581,24 +539,6 @@ class OpenDataPortalRecord(BASE, ModelBase):
         ),
         Index('OPENDATA_RECORDS_SC_NM_IDX', 'scope', 'name'),
         {'mysql_engine': 'InnoDB'},
-    )
-
-
-class OpenDataMeta(BASE, ModelBase):
-    """Mapping between OpenData DIDs and DOIs"""
-    __tablename__ = 'dids_opendata_meta'
-
-    scope: Mapped[InternalScope] = mapped_column(InternalScopeString(common_schema.get_schema_value('SCOPE_LENGTH')))
-    name: Mapped[str] = mapped_column(String(common_schema.get_schema_value('NAME_LENGTH')))
-    meta = mapped_column(JSON(), nullable=False)
-
-    __table_args__ = (
-        PrimaryKeyConstraint('scope', 'name', name='OPENDATA_META_PK'),
-        ForeignKeyConstraint(
-            ['scope', 'name'],
-            ['dids_opendata.scope', 'dids_opendata.name'],
-            name='OPENDATA_META_FK',
-        ),
     )
 
 

@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import json
 import re
 import time
 from configparser import NoOptionError
@@ -229,6 +230,7 @@ class TestOpenDataCore:
         doi = doi_factory()
         record_id = 1_000_000_000 + time.time_ns() % 1_000_000_000
         meta = {"test": "metadata"}
+        url = 'https://opendata.cern.ch'
 
         try:
             add_did(
@@ -238,24 +240,23 @@ class TestOpenDataCore:
             opendata.add_opendata_did(
                 scope=mock_scope, name=name, session=db_write_session
             )
-            opendata.update_opendata_did(
-                scope=mock_scope, name=name, doi=doi,
-                record_id=record_id, meta=meta, session=db_write_session
+            record = opendata.add_opendata_portal_record(
+                scope=mock_scope, name=name, url=url, doi=doi,
+                record_id=record_id, meta=meta, session=db_write_session,
             )
             db_write_session.commit()
 
-            # Verify that all dependent entries exist before deletion.
-            assert opendata.get_opendata_doi(
-                scope=mock_scope, name=name, session=db_write_session
-            ) == doi
-            assert opendata.get_opendata_record_id(
-                scope=mock_scope, name=name, session=db_write_session
-            ) == record_id
-            assert opendata.get_opendata_meta(
-                scope=mock_scope, name=name, session=db_write_session
-            ) == meta
+            records = opendata.get_opendata_portal_records(
+                scope=mock_scope, name=name, session=db_write_session,
+            )
+            assert len(records) == 1
+            assert records[0]['id'] == record['id']
+            assert records[0]['url'] == url
+            assert records[0]['doi'] == doi
+            assert records[0]['record_id'] == record_id
+            assert records[0]['meta'] == meta
 
-            # Delete the OpenData entry and its dependencies.
+            # Deleting an OpenData registration removes all portal records.
             opendata.delete_opendata_did(
                 scope=mock_scope, name=name, session=db_write_session
             )
@@ -266,45 +267,33 @@ class TestOpenDataCore:
                     scope=mock_scope, name=name, session=db_write_session
                 )
 
-            assert opendata.get_opendata_doi(
-                scope=mock_scope, name=name, session=db_write_session
-            ) is None
-            assert opendata.get_opendata_record_id(
-                scope=mock_scope, name=name, session=db_write_session
-            ) is None
-            assert opendata.get_opendata_meta(
-                scope=mock_scope, name=name, session=db_write_session
-            ) == {}
+            assert db_write_session.execute(
+                select(models.OpenDataPortalRecord).where(
+                    models.OpenDataPortalRecord.scope == mock_scope,
+                    models.OpenDataPortalRecord.name == name,
+                )
+            ).scalar_one_or_none() is None
 
-            # The original DID must still exist.
-            did = db_write_session.execute(
+            # The original Rucio DID must remain registered.
+            assert db_write_session.execute(
                 select(models.DataIdentifier).where(
                     models.DataIdentifier.scope == mock_scope,
                     models.DataIdentifier.name == name,
                 )
-            ).scalar_one_or_none()
-
-            assert did is not None
-
+            ).scalar_one_or_none() is not None
         finally:
             db_write_session.rollback()
-
-            # Clean up any remaining test data.
             for model in (
-                models.OpenDataDOI,
-                models.OpenDataRecord,
-                models.OpenDataMeta,
+                models.OpenDataPortalRecord,
                 models.OpenDataDid,
                 models.DataIdentifier,
             ):
-                stmt = delete(
-                    model
-                ).where(
-                    model.scope == mock_scope,
-                    model.name == name,
+                db_write_session.execute(
+                    delete(model).where(
+                        model.scope == mock_scope,
+                        model.name == name,
+                    )
                 )
-                db_write_session.execute(stmt)
-
             db_write_session.commit()
 
     @pytest.mark.skipif(
@@ -318,16 +307,19 @@ class TestOpenDataCore:
         opendata.add_opendata_did(
             scope=mock_scope, name=name, session=db_write_session
         )
+        record = opendata.add_opendata_portal_record(
+            scope=mock_scope, name=name, url='https://opendata.cern.ch',
+            record_id=1_000_000_000 + time.time_ns() % 1_000_000_000,
+            session=db_write_session,
+        )
         db_write_session.commit()
 
-        # Verify that all four foreign keys have no ON DELETE CASCADE.
+        # Neither the DID nor its publication records may be cascade-deleted.
         inspector = inspect(db_write_session.connection())
         schema = models.OpenDataDid.__table__.schema
         foreign_keys = (
             ('dids_opendata', 'OPENDATA_DID_FK'),
-            ('dids_opendata_doi', 'OPENDATA_DOI_FK'),
-            ('dids_opendata_record', 'OPENDATA_RECORD_FK'),
-            ('dids_opendata_meta', 'OPENDATA_META_FK'),
+            ('dids_opendata_records', 'OPENDATA_RECORDS_DID_FK'),
         )
 
         for table, constraint in foreign_keys:
@@ -344,7 +336,7 @@ class TestOpenDataCore:
                 != 'CASCADE'
             ), f"{constraint} still uses ON DELETE CASCADE"
 
-        # The database must prevent deletion of a referenced DID.
+        # A Rucio DID referenced by an OpenData DID cannot be deleted.
         with pytest.raises(IntegrityError) as error:
             with db_write_session.begin_nested():
                 db_write_session.execute(
@@ -353,23 +345,31 @@ class TestOpenDataCore:
                         models.DataIdentifier.name == name,
                     )
                 )
-
         assert 'OPENDATA_DID_FK' in str(error.value).upper()
 
-        # Both the original DID and its OpenData entry must remain.
-        did = db_write_session.execute(
+        # Nor may an OpenData DID be deleted while portal records reference it.
+        with pytest.raises(IntegrityError) as error:
+            with db_write_session.begin_nested():
+                db_write_session.execute(
+                    delete(models.OpenDataDid).where(
+                        models.OpenDataDid.scope == mock_scope,
+                        models.OpenDataDid.name == name,
+                    )
+                )
+        assert 'OPENDATA_RECORDS_DID_FK' in str(error.value).upper()
+
+        assert db_write_session.execute(
             select(models.DataIdentifier).where(
                 models.DataIdentifier.scope == mock_scope,
                 models.DataIdentifier.name == name,
             )
-        ).scalar_one_or_none()
-
-        assert did is not None
-
-        opendata_did = opendata.get_opendata_did(
+        ).scalar_one_or_none() is not None
+        assert opendata.get_opendata_did(
             scope=mock_scope, name=name, session=db_write_session
-        )
-        assert opendata_did['state'] == OpenDataDIDState.DRAFT
+        )['state'] == OpenDataDIDState.DRAFT
+        assert opendata.get_opendata_portal_records(
+            scope=mock_scope, name=name, session=db_write_session
+        )[0]['id'] == record['id']
 
     @pytest.mark.parametrize(
         'state',
@@ -384,9 +384,9 @@ class TestOpenDataCore:
         opendata.add_opendata_did(
             scope=mock_scope, name=name, session=db_write_session
         )
-        opendata.update_opendata_did(
-            scope=mock_scope, name=name, doi=doi,
-            session=db_write_session
+        record = opendata.add_opendata_portal_record(
+            scope=mock_scope, name=name, url='https://opendata.cern.ch',
+            doi=doi, session=db_write_session,
         )
 
         # A DID must be closed before being published.
@@ -415,15 +415,16 @@ class TestOpenDataCore:
                 session=db_write_session
             )
 
-        # The OpenData entry and DOI must remain unchanged.
-        opendata_did = opendata.get_opendata_did(
+        # Both the OpenData registration and publication must remain unchanged.
+        assert opendata.get_opendata_did(
+            scope=mock_scope, name=name, session=db_write_session
+        )['state'] == state
+        records = opendata.get_opendata_portal_records(
             scope=mock_scope, name=name, session=db_write_session
         )
-        assert opendata_did['state'] == state
-
-        assert opendata.get_opendata_doi(
-            scope=mock_scope, name=name, session=db_write_session
-        ) == doi
+        assert len(records) == 1
+        assert records[0]['id'] == record['id']
+        assert records[0]['doi'] == doi
 
     def test_opendata_dids_update(self, did_factory, mock_scope, db_write_session):
         name = did_factory.make_dataset(scope=mock_scope, session=db_write_session)["name"]
@@ -483,104 +484,152 @@ class TestOpenDataCore:
         assert state == OpenDataDIDState.PUBLIC
 
     @skip_unsupported_dialect
-    def test_opendata_dids_meta_update(self, did_factory, mock_scope, db_write_session):
+    def test_opendata_dids_meta_update(self, did_factory, mock_scope, doi_factory, db_write_session):
         name = did_factory.make_dataset(scope=mock_scope, session=db_write_session)["name"]
-
         opendata.add_opendata_did(scope=mock_scope, name=name, session=db_write_session)
-
+        record = opendata.add_opendata_portal_record(
+            scope=mock_scope, name=name, url='https://opendata.cern.ch',
+            doi=doi_factory(), session=db_write_session,
+        )
         db_write_session.commit()
 
-        meta = opendata.get_opendata_meta(scope=mock_scope, name=name, session=db_write_session)
+        records = opendata.get_opendata_portal_records(
+            scope=mock_scope, name=name, session=db_write_session,
+        )
+        assert len(records) == 1
+        assert records[0]['meta'] in (None, {})
 
-        assert meta == {}, "'meta' should be empty"
         meta_new = {"test": "test", "key": {"test": "test"}}
-
-        opendata.update_opendata_did(scope=mock_scope, name=name, meta=meta_new, session=db_write_session)
-
+        updated = opendata.update_opendata_portal_record(
+            scope=mock_scope, name=name, record_uuid=record['id'],
+            meta=meta_new, session=db_write_session,
+        )
+        assert updated['meta'] == meta_new
         db_write_session.commit()
 
-        meta = opendata.get_opendata_meta(scope=mock_scope, name=name, session=db_write_session)
-
-        assert meta == meta_new, "'meta' should be updated"
+        records = opendata.get_opendata_portal_records(
+            scope=mock_scope, name=name, session=db_write_session,
+        )
+        assert records[0]['id'] == record['id']
+        assert records[0]['meta'] == meta_new
 
     def test_opendata_doi_update(self, did_factory, mock_scope, doi_factory, db_write_session):
         name = did_factory.make_dataset(scope=mock_scope, session=db_write_session)["name"]
-
         opendata.add_opendata_did(scope=mock_scope, name=name, session=db_write_session)
-
         doi = doi_factory()
-
-        opendata.update_opendata_did(scope=mock_scope, name=name, doi=doi, session=db_write_session)
-
+        record = opendata.add_opendata_portal_record(
+            scope=mock_scope, name=name, url='https://opendata.cern.ch',
+            doi=doi, session=db_write_session,
+        )
         db_write_session.commit()
 
-        doi_after = opendata.get_opendata_did(scope=mock_scope, name=name, session=db_write_session)["doi"]
+        opendata_did = opendata.get_opendata_did(
+            scope=mock_scope, name=name, session=db_write_session
+        )
+        assert any(
+            entry['doi'] == doi
+            for group in opendata_did['identifiers']
+            for entry in group['records']
+        )
 
-        assert doi_after == doi, "DOI should be updated"
-
+        doi_new = doi_factory()
+        updated = opendata.update_opendata_portal_record(
+            scope=mock_scope, name=name, record_uuid=record['id'],
+            doi=doi_new, session=db_write_session,
+        )
+        assert updated['id'] == record['id']
+        assert updated['doi'] == doi_new
         db_write_session.commit()
 
-        doi_after = opendata.get_opendata_doi(scope=mock_scope, name=name, session=db_write_session)
-
-        assert doi_after == doi, "DOI should be updated"
-
-        doi = doi_factory()
-        opendata.update_opendata_doi(scope=mock_scope, name=name, doi=doi, session=db_write_session)
-
-        db_write_session.commit()
-
-        doi_after = opendata.get_opendata_did(scope=mock_scope, name=name, session=db_write_session)["doi"]
-
-        assert doi_after == doi, "DOI should be updated"
+        records = opendata.get_opendata_portal_records(
+            scope=mock_scope, name=name, session=db_write_session,
+        )
+        assert len(records) == 1
+        assert records[0]['doi'] == doi_new
+        opendata_did = opendata.get_opendata_did(
+            scope=mock_scope, name=name, session=db_write_session,
+        )
+        assert any(
+            entry['doi'] == doi_new
+            for group in opendata_did['identifiers']
+            for entry in group['records']
+        )
 
     def test_opendata_doi_duplicate(self, mock_scope, did_factory, doi_factory, db_write_session):
         name_first = did_factory.make_dataset(scope=mock_scope, session=db_write_session)["name"]
         name_second = did_factory.make_dataset(scope=mock_scope, session=db_write_session)["name"]
-
         doi = doi_factory()
 
         for name in [name_first, name_second]:
             opendata.add_opendata_did(scope=mock_scope, name=name, session=db_write_session)
 
-        opendata.update_opendata_doi(scope=mock_scope, name=name_first, doi=doi, session=db_write_session)
-
+        opendata.add_opendata_portal_record(
+            scope=mock_scope, name=name_first, url='https://opendata.cern.ch',
+            doi=doi, session=db_write_session,
+        )
         with pytest.raises(OpenDataDuplicateDOI):
             with db_write_session.begin_nested():
-                opendata.update_opendata_doi(scope=mock_scope, name=name_second, doi=doi, session=db_write_session)
+                opendata.add_opendata_portal_record(
+                    scope=mock_scope, name=name_second, url='https://opendata.cern.ch',
+                    doi=doi, session=db_write_session,
+                )
+
+        other_record = opendata.add_opendata_portal_record(
+            scope=mock_scope, name=name_second, url='https://opendata.cern.ch',
+            doi=doi_factory(), session=db_write_session,
+        )
+        with pytest.raises(OpenDataDuplicateDOI):
+            with db_write_session.begin_nested():
+                opendata.update_opendata_portal_record(
+                    scope=mock_scope, name=name_second,
+                    record_uuid=other_record['id'], doi=doi,
+                    session=db_write_session,
+                )
 
     def test_opendata_record_id_update(self, did_factory, mock_scope, db_write_session):
         name = did_factory.make_dataset(scope=mock_scope, session=db_write_session)["name"]
-
         opendata.add_opendata_did(scope=mock_scope, name=name, session=db_write_session)
-
         record_id_first = 1_000_000_000 + time.time_ns() % 1_000_000_000
-
-        opendata.update_opendata_did(scope=mock_scope, name=name, record_id=record_id_first, session=db_write_session)
-
+        record = opendata.add_opendata_portal_record(
+            scope=mock_scope, name=name, url='https://opendata.cern.ch',
+            record_id=record_id_first, session=db_write_session,
+        )
         db_write_session.commit()
 
-        record_id_after = opendata.get_opendata_did(scope=mock_scope, name=name, session=db_write_session)["record_id"]
-
-        assert record_id_after == record_id_first, f"Record ID should be updated to {record_id_first}, fetched from `get_opendata_did`"
-
-        db_write_session.commit()
-
-        record_id_after = opendata.get_opendata_record_id(scope=mock_scope, name=name, session=db_write_session)
-
-        assert record_id_after == record_id_first, f"Record ID should be updated to {record_id_first}, fetched from `get_opendata_record_id`"
+        opendata_did = opendata.get_opendata_did(
+            scope=mock_scope, name=name, session=db_write_session,
+        )
+        assert any(
+            entry['record_id'] == record_id_first
+            for group in opendata_did['identifiers']
+            for entry in group['records']
+        )
+        assert opendata.get_opendata_portal_records(
+            scope=mock_scope, name=name, session=db_write_session,
+        )[0]['record_id'] == record_id_first
 
         record_id_second = record_id_first + 1
-        opendata.update_opendata_record_id(scope=mock_scope, name=name, record_id=record_id_second,
-                                           session=db_write_session)
-
+        updated = opendata.update_opendata_portal_record(
+            scope=mock_scope, name=name, record_uuid=record['id'],
+            record_id=record_id_second, session=db_write_session,
+        )
+        assert updated['id'] == record['id']
+        assert updated['record_id'] == record_id_second
         db_write_session.commit()
 
-        record_id_after = opendata.get_opendata_did(scope=mock_scope, name=name, session=db_write_session)["record_id"]
-
-        assert record_id_after == record_id_second, f"Record ID should be updated (second time) to {record_id_second}, fetched from `get_opendata_did`"
+        assert opendata.get_opendata_portal_records(
+            scope=mock_scope, name=name, session=db_write_session,
+        )[0]['record_id'] == record_id_second
+        opendata_did = opendata.get_opendata_did(
+            scope=mock_scope, name=name, session=db_write_session,
+        )
+        assert any(
+            entry['record_id'] == record_id_second
+            for group in opendata_did['identifiers']
+            for entry in group['records']
+        )
 
         opendata.delete_opendata_did(scope=mock_scope, name=name, session=db_write_session)
-
         db_write_session.commit()
 
     def test_opendata_record_id_duplicate(self, mock_scope, did_factory, db_write_session):
@@ -591,26 +640,41 @@ class TestOpenDataCore:
             opendata.add_opendata_did(scope=mock_scope, name=name, session=db_write_session)
 
         record_id = 1_000_000_000 + time.time_ns() % 1_000_000_000
-
-        opendata.update_opendata_did(scope=mock_scope, name=name_first, record_id=record_id, session=db_write_session)
-
+        opendata.add_opendata_portal_record(
+            scope=mock_scope, name=name_first, url='https://opendata.cern.ch',
+            record_id=record_id, session=db_write_session,
+        )
         db_write_session.commit()
 
-        # delete it so we can use the record id in another did
+        # Free the identifier by unregistering the first OpenData DID.
         opendata.delete_opendata_did(scope=mock_scope, name=name_first, session=db_write_session)
-
         db_write_session.commit()
 
-        # set previously used record id to another did
-        opendata.update_opendata_did(scope=mock_scope, name=name_second, record_id=record_id, session=db_write_session)
+        assert db_write_session.execute(
+            select(models.OpenDataPortalRecord).where(
+                models.OpenDataPortalRecord.scope == mock_scope,
+                models.OpenDataPortalRecord.name == name_first,
+            )
+        ).scalar_one_or_none() is None
 
-        # add back previously deleted did so we can test for duplicates
+        # It can now be reused by another dataset on the same portal.
+        record = opendata.add_opendata_portal_record(
+            scope=mock_scope, name=name_second, url='https://opendata.cern.ch',
+            record_id=record_id, session=db_write_session,
+        )
+        db_write_session.commit()
+
         opendata.add_opendata_did(scope=mock_scope, name=name_first, session=db_write_session)
-
         with pytest.raises(OpenDataDuplicateRecordID):
             with db_write_session.begin_nested():
-                opendata.update_opendata_did(scope=mock_scope, name=name_first, record_id=record_id,
-                                             session=db_write_session)
+                opendata.add_opendata_portal_record(
+                    scope=mock_scope, name=name_first, url='https://opendata.cern.ch',
+                    record_id=record_id, session=db_write_session,
+                )
+
+        assert opendata.get_opendata_portal_records(
+            scope=mock_scope, name=name_second, session=db_write_session,
+        )[0]['id'] == record['id']
 
     def test_opendata_dids_list(self, mock_scope, did_factory, db_write_session):
         dids = [
@@ -1175,6 +1239,86 @@ class TestOpenDataGateway:
                 vo=vo,
             )
 
+    def test_opendata_gateway_portal_record_permissions(
+            self, vo, root_account, random_account, did_factory, doi_factory):
+        """Only authorized accounts may modify portal publication records."""
+        did = did_factory.make_dataset()
+        scope = did['scope'].external
+        name = did['name']
+        root = root_account.external
+        normal_user = random_account.external
+        url = 'https://opendata.cern.ch'
+        doi = doi_factory()
+        record_id = 1_000_000_000 + time.time_ns() % 1_000_000_000
+
+        gateway_opendata.add_opendata_did(
+            scope=scope, name=name, issuer=root, vo=vo,
+        )
+        try:
+            with pytest.raises(AccessDenied):
+                gateway_opendata.add_opendata_portal_record(
+                    scope=scope, name=name, url=url, doi=doi,
+                    issuer=normal_user, vo=vo,
+                )
+
+            record = gateway_opendata.add_opendata_portal_record(
+                scope=scope, name=name, url=url, doi=doi,
+                record_id=record_id, meta={'title': 'Original'},
+                issuer=root, vo=vo,
+            )
+            record_uuid = record['id']
+
+            records = gateway_opendata.get_opendata_portal_records(
+                scope=scope, name=name, vo=vo,
+            )
+            assert len(records) == 1
+            assert records[0]['id'] == record_uuid
+
+            with pytest.raises(AccessDenied):
+                gateway_opendata.update_opendata_portal_record(
+                    scope=scope, name=name, record_uuid=record_uuid,
+                    meta={'title': 'Unauthorized'}, issuer=normal_user, vo=vo,
+                )
+
+            # An omitted identifier must not be changed by a metadata update.
+            updated = gateway_opendata.update_opendata_portal_record(
+                scope=scope, name=name, record_uuid=record_uuid,
+                meta={'title': 'Updated'}, issuer=root, vo=vo,
+            )
+            assert updated['doi'] == doi
+            assert updated['record_id'] == record_id
+            assert updated['meta'] == {'title': 'Updated'}
+
+            # Explicit None clears the DOI, preserving the RecordID.
+            updated = gateway_opendata.update_opendata_portal_record(
+                scope=scope, name=name, record_uuid=record_uuid,
+                doi=None, issuer=root, vo=vo,
+            )
+            assert updated['doi'] is None
+            assert updated['record_id'] == record_id
+
+            with pytest.raises(AccessDenied):
+                gateway_opendata.delete_opendata_portal_record(
+                    scope=scope, name=name, record_uuid=record_uuid,
+                    issuer=normal_user, vo=vo,
+                )
+
+            assert len(gateway_opendata.get_opendata_portal_records(
+                scope=scope, name=name, vo=vo,
+            )) == 1
+
+            gateway_opendata.delete_opendata_portal_record(
+                scope=scope, name=name, record_uuid=record_uuid,
+                issuer=root, vo=vo,
+            )
+            assert gateway_opendata.get_opendata_portal_records(
+                scope=scope, name=name, vo=vo,
+            ) == []
+        finally:
+            gateway_opendata.delete_opendata_did(
+                scope=scope, name=name, issuer=root, vo=vo,
+            )
+
 
 @pytest.mark.noparallel(reason="Changes in configuration values and race conditions")
 class TestOpenDataClient:
@@ -1246,35 +1390,95 @@ class TestOpenDataClient:
 
         if not config_has_section('opendata'):
             config_add_section('opendata')
-
         config_set('opendata', 'rse_expression', OPENDATA_RSE_EXPRESSION)
 
-        # Add it as a DID
         rucio_client.add_did(scope=scope, name=name, did_type="DATASET")
-
-        # Add it as open data
         rucio_client.add_opendata_did(scope=scope, name=name)
+
         opendata_did = rucio_client.get_opendata_did(scope=scope, name=name)
+        assert opendata_did["scope"] == scope
+        assert opendata_did["name"] == name
+        assert opendata_did["state"] == "DRAFT"
+        assert opendata_did["identifiers"] == []
+        assert "doi" not in opendata_did
+        assert "record_id" not in opendata_did
+        assert "meta" not in opendata_did
+        assert "files" not in opendata_did
 
-        assert opendata_did["scope"] == scope, "Scope does not match"
-        assert opendata_did["name"] == name, "Name does not match"
-        assert opendata_did["state"] == "DRAFT", "State does not match"
+        opendata_did = rucio_client.get_opendata_did(
+            scope=scope, name=name, include_files=True,
+        )
+        assert opendata_did["identifiers"] == []
+        assert "files" in opendata_did
 
-        # Here we also test that doi is returned as key by default because `include_doi` is True by default
-        assert opendata_did["doi"] is None, "DOI should be None"
-        assert opendata_did["record_id"] is None, "Record ID should be None"
-        assert "files" not in opendata_did, "Files should not be present in the response"
-        assert "meta" not in opendata_did, "Meta should not be present in the response"
+    def test_opendata_portal_records_client(
+            self, mock_scope, rucio_client, opendata_db_cleanup, doi_factory):
+        name = did_name_generator(did_type="dataset")
+        opendata_db_cleanup(name)
+        scope = str(mock_scope)
+        doi = doi_factory()
+        record_id = 1_000_000_000 + time.time_ns() % 1_000_000_000
+        url = "https://opendata.cern.ch"
 
-        opendata_did = rucio_client.get_opendata_did(scope=scope, name=name,
-                                                     include_files=True, include_metadata=True,
-                                                     include_doi=True, include_record_id=True)
-        assert opendata_did["doi"] is None, "DOI should still be None"
-        assert opendata_did["record_id"] is None, "Record ID should still be None"
-        assert "files" in opendata_did, "Files should be present in the response"
-        assert "meta" in opendata_did, "Meta should be present in the response"
-        meta = opendata_did["meta"]
-        assert meta == {}, "'meta' should be empty"
+        rucio_client.add_did(scope=scope, name=name, did_type="DATASET")
+        rucio_client.add_opendata_did(scope=scope, name=name)
+        try:
+            record = rucio_client.add_opendata_portal_record(
+                scope=scope, name=name, url=url, doi=doi,
+                record_id=record_id, meta={"title": "Original"},
+            )
+            record_uuid = record["id"]
+
+            records = rucio_client.get_opendata_portal_records(
+                scope=scope, name=name,
+            )["records"]
+            assert len(records) == 1
+            assert records[0]["id"] == record_uuid
+            assert records[0]["doi"] == doi
+            assert records[0]["record_id"] == record_id
+
+            detail = rucio_client.get_opendata_did(scope=scope, name=name)
+            assert len(detail["identifiers"]) == 1
+            assert detail["identifiers"][0]["url"] == url
+            assert detail["identifiers"][0]["records"][0]["doi"] == doi
+
+            updated = rucio_client.update_opendata_portal_record(
+                scope=scope, name=name, record_uuid=record_uuid,
+                meta={"title": "Updated"},
+            )
+            assert updated["doi"] == doi
+            assert updated["record_id"] == record_id
+            assert updated["meta"] == {"title": "Updated"}
+
+            updated = rucio_client.update_opendata_portal_record(
+                scope=scope, name=name, record_uuid=record_uuid,
+                record_id=None,
+            )
+            assert updated["record_id"] is None
+            assert updated["doi"] == doi
+
+            updated = rucio_client.update_opendata_portal_record(
+                scope=scope, name=name, record_uuid=record_uuid,
+                record_id=record_id,
+            )
+            assert updated["record_id"] == record_id
+            assert updated["doi"] == doi
+
+            updated = rucio_client.update_opendata_portal_record(
+                scope=scope, name=name, record_uuid=record_uuid,
+                doi=None,
+            )
+            assert updated["doi"] is None
+            assert updated["record_id"] == record_id
+
+            assert rucio_client.delete_opendata_portal_record(
+                scope=scope, name=name, record_uuid=record_uuid,
+            )
+            assert rucio_client.get_opendata_portal_records(
+                scope=scope, name=name,
+            )["records"] == []
+        finally:
+            rucio_client.remove_opendata_did(scope=scope, name=name)
 
 
 @pytest.mark.noparallel(reason="Changes in configuration values and race conditions")
@@ -1294,6 +1498,123 @@ class TestOpenDataAPI:
             self.api_endpoint_public,
         )
         assert response.status_code == 200, f"Expected 200 OK, got {response.status_code}"
+
+    def test_opendata_public_api_identifiers_and_visibility(
+            self, rest_client, auth_token, root_account, mock_scope,
+            opendata_db_cleanup, db_write_session, doi_factory):
+        """Only PUBLIC datasets expose their publication identifiers anonymously."""
+        draft_name = did_name_generator(did_type='dataset')
+        published_name = did_name_generator(did_type='dataset')
+        names = (draft_name, published_name)
+        request_headers = headers(auth(auth_token))
+        portal_url = 'https://opendata.cern.ch'
+        draft_doi = doi_factory()
+        published_doi = doi_factory()
+        record_id = 1_000_000_000 + time.time_ns() % 1_000_000_000
+
+        for name in names:
+            opendata_db_cleanup(name)
+
+        try:
+            for name, doi in ((draft_name, draft_doi), (published_name, published_doi)):
+                add_did(scope=mock_scope, name=name, account=root_account,
+                        did_type=DIDType.DATASET)
+                endpoint = f'{self.api_endpoint}/{mock_scope}/{name}'
+                response = rest_client.post(endpoint, headers=request_headers)
+                assert response.status_code == 201
+
+                response = rest_client.post(
+                    f'{endpoint}/records',
+                    headers=request_headers,
+                    json={
+                        'url': portal_url,
+                        'doi': doi,
+                        'record_id': record_id if name == published_name else None,
+                        'meta': {'title': f'Publication for {name}'},
+                    },
+                )
+                assert response.status_code == 201
+
+            draft_public_url = f'{self.api_endpoint_public}/{mock_scope}/{draft_name}'
+            published_public_url = f'{self.api_endpoint_public}/{mock_scope}/{published_name}'
+
+            # DRAFT publication identifiers must not be accessible anonymously.
+            for url in (draft_public_url, f'{draft_public_url}?state=draft'):
+                response = rest_client.get(url)
+                assert response.status_code == 404
+
+            set_status(scope=mock_scope, name=published_name, open=False)
+            response = rest_client.put(
+                f'{self.api_endpoint}/{mock_scope}/{published_name}',
+                headers=request_headers,
+                json={'state': 'public'},
+            )
+            assert response.status_code == 200
+
+            # No authentication token is provided to these requests.
+            response = rest_client.get(published_public_url)
+            assert response.status_code == 200
+            assert response.json['state'] == 'PUBLIC'
+            assert 'doi' not in response.json
+            assert 'record_id' not in response.json
+            assert 'meta' not in response.json
+            assert len(response.json['identifiers']) == 1
+
+            publication = response.json['identifiers'][0]
+            assert publication['url'] == portal_url
+            assert len(publication['records']) == 1
+            assert publication['records'][0]['doi'] == published_doi
+            assert publication['records'][0]['record_id'] == record_id
+            assert publication['records'][0]['meta'] == {
+                'title': f'Publication for {published_name}',
+            }
+
+            # The caller cannot override the PUBLIC filter with a query argument.
+            response = rest_client.get(f'{published_public_url}?state=draft')
+            assert response.status_code == 200
+            assert response.json['state'] == 'PUBLIC'
+
+            response = rest_client.get(f'{self.api_endpoint_public}?state=draft')
+            assert response.status_code == 200
+            visible_names = {did['name'] for did in response.json['dids']}
+            assert published_name in visible_names
+            assert draft_name not in visible_names
+
+            # A previously PUBLIC dataset must disappear after suspension.
+            response = rest_client.put(
+                f'{self.api_endpoint}/{mock_scope}/{published_name}',
+                headers=request_headers,
+                json={'state': 'suspended'},
+            )
+            assert response.status_code == 200
+
+            for url in (published_public_url, f'{published_public_url}?state=draft'):
+                response = rest_client.get(url)
+                assert response.status_code == 404
+
+            response = rest_client.get(self.api_endpoint_public)
+            assert response.status_code == 200
+            assert published_name not in {did['name'] for did in response.json['dids']}
+
+        finally:
+            # Deletion is allowed only for DRAFT OpenData DIDs. Restore the
+            # test-only states, remove publications via the Core, and let
+            # opendata_db_cleanup remove the underlying Rucio DIDs.
+            db_write_session.rollback()
+            for name in names:
+                entry = db_write_session.execute(
+                    select(models.OpenDataDid).where(
+                        models.OpenDataDid.scope == mock_scope,
+                        models.OpenDataDid.name == name,
+                    )
+                ).scalar_one_or_none()
+                if entry is not None:
+                    entry.state = OpenDataDIDState.DRAFT
+                    db_write_session.flush()
+                    opendata.delete_opendata_did(
+                        scope=mock_scope, name=name, session=db_write_session,
+                    )
+            db_write_session.commit()
 
     def test_opendata_api_add_remove(self, rest_client, auth_token, root_account, mock_scope, opendata_db_cleanup):
         name = did_name_generator(did_type="dataset")
@@ -1345,6 +1666,137 @@ class TestOpenDataAPI:
             headers=request_headers,
         )
         assert response.status_code == 404, f"Expected 404 Not Found, got {response.status_code}"
+
+    def test_opendata_api_portal_records(
+            self, rest_client, auth_token, root_account, mock_scope,
+            opendata_db_cleanup, doi_factory):
+        """Exercise publication-record REST CRUD and omission/null semantics."""
+        name = did_name_generator(did_type='dataset')
+        opendata_db_cleanup(name)
+        endpoint = f'{self.api_endpoint}/{mock_scope}/{name}'
+        records_endpoint = f'{endpoint}/records'
+        request_headers = headers(auth(auth_token))
+        doi = doi_factory()
+        record_id = 1_000_000_000 + time.time_ns() % 1_000_000_000
+
+        add_did(scope=mock_scope, name=name, account=root_account,
+                did_type=DIDType.DATASET)
+        response = rest_client.post(endpoint, headers=request_headers)
+        assert response.status_code == 201
+
+        try:
+            response = rest_client.get(endpoint, headers=request_headers)
+            assert response.status_code == 200
+            assert response.json['identifiers'] == []
+            assert 'doi' not in response.json
+            assert 'record_id' not in response.json
+            assert 'meta' not in response.json
+
+            response = rest_client.post(
+                records_endpoint, headers=request_headers,
+                json={'url': 'https://opendata.cern.ch'},
+            )
+            assert response.status_code == 400  # An identifier is required.
+
+            response = rest_client.post(
+                records_endpoint, headers=request_headers,
+                json={
+                    'url': 'https://opendata.cern.ch',
+                    'doi': doi,
+                    'record_id': record_id,
+                    'meta': {'title': 'First'},
+                },
+            )
+            assert response.status_code == 201
+            record_uuid = response.json['id']
+            assert response.json['doi'] == doi
+            assert response.json['record_id'] == record_id
+
+            response = rest_client.get(records_endpoint, headers=request_headers)
+            assert response.status_code == 200
+            assert len(response.json['records']) == 1
+            assert response.json['records'][0]['id'] == record_uuid
+
+            response = rest_client.get(endpoint, headers=request_headers)
+            assert response.status_code == 200
+            identifiers = response.json['identifiers']
+            assert len(identifiers) == 1
+            assert identifiers[0]['url'] == 'https://opendata.cern.ch'
+            assert identifiers[0]['records'][0]['id'] == record_uuid
+
+            response = rest_client.post(
+                records_endpoint, headers=request_headers,
+                json={'url': 'https://zenodo.org', 'doi': doi},
+            )
+            assert response.status_code == 409  # DOI is globally unique.
+
+            response = rest_client.post(
+                records_endpoint, headers=request_headers,
+                json={'url': 'https://opendata.cern.ch', 'record_id': record_id},
+            )
+            assert response.status_code == 409  # RecordID is unique per portal.
+
+            record_endpoint = f'{records_endpoint}/{record_uuid}'
+            response = rest_client.put(
+                record_endpoint, headers=request_headers,
+                json={'meta': {'title': 'Updated'}},
+            )
+            assert response.status_code == 200
+            assert response.json['meta'] == {'title': 'Updated'}
+            assert response.json['doi'] == doi
+            assert response.json['record_id'] == record_id
+
+            response = rest_client.put(
+                record_endpoint, headers=request_headers,
+                json={'record_id': None},
+            )
+            assert response.status_code == 200
+            assert response.json['record_id'] is None
+            assert response.json['doi'] == doi
+
+            response = rest_client.put(
+                record_endpoint, headers=request_headers,
+                json={'doi': None},
+            )
+            assert response.status_code == 400  # Both cannot be null.
+
+            response = rest_client.put(
+                record_endpoint, headers=request_headers,
+                json={'record_id': record_id},
+            )
+            assert response.status_code == 200
+            response = rest_client.put(
+                record_endpoint, headers=request_headers,
+                json={'doi': None},
+            )
+            assert response.status_code == 200
+            assert response.json['doi'] is None
+            assert response.json['record_id'] == record_id
+
+            response = rest_client.put(
+                record_endpoint, headers=request_headers, json={},
+            )
+            assert response.status_code == 400
+
+            # State updates must not silently accept the removed DID fields.
+            response = rest_client.put(
+                endpoint, headers=request_headers, json={'doi': doi},
+            )
+            assert response.status_code == 400
+
+            response = rest_client.delete(record_endpoint, headers=request_headers)
+            assert response.status_code == 204
+            response = rest_client.delete(record_endpoint, headers=request_headers)
+            assert response.status_code == 404
+            response = rest_client.get(records_endpoint, headers=request_headers)
+            assert response.status_code == 200
+            assert response.json['records'] == []
+            response = rest_client.get(endpoint, headers=request_headers)
+            assert response.status_code == 200
+            assert response.json['identifiers'] == []
+        finally:
+            response = rest_client.delete(endpoint, headers=request_headers)
+            assert response.status_code == 204
 
     def test_opendata_api_get_download_urls(self, rest_client, auth_token, root_account, mock_scope, opendata_db_cleanup):
         name = did_name_generator(did_type="dataset")
@@ -1402,8 +1854,12 @@ class TestOpenDataCLI:
         options = set()
 
         for line in options_block.splitlines():
-            # Match all long-form options starting with "--"
-            options.update(re.findall(r"--\w[\w-]*", line))
+            # Only parse option declarations, not wrapped help descriptions.
+            if not line.startswith("  ") or line.startswith("   "):
+                continue
+
+            declaration = re.split(r"\s{2,}", line.strip(), maxsplit=1)[0]
+            options.update(re.findall(r"--\w[\w-]*", declaration))
 
         return options
 
@@ -1423,22 +1879,29 @@ class TestOpenDataCLI:
         subcommands = self.extract_subcommands(stdout)
         assert subcommands == subcommands_expected, f"Expected subcommands {subcommands_expected}, got {subcommands}"
 
+    def test_opendata_cli_record_help(self):
+        exitcode, stdout, stderr = execute("rucio opendata record --help")
+        assert exitcode == 0, stderr
+        assert self.extract_subcommands(stdout) == {"add", "list", "update", "remove"}
+
     @pytest.mark.parametrize("subcommand, expected_options", [
-        ("add", {"--help"}),
-        ("list", {"--help", "--state", "--public", "--short"}),
-        ("show", {"--help", "--meta", "--files", "--public", "--download-urls"}),
-        ("update", {"--help", "--meta", "--state", "--doi", "--record-id"}),
-        ("remove", {"--help"}),
+        ("did add", {"--help"}),
+        ("did list", {"--help", "--state", "--public", "--short"}),
+        ("did show", {"--help", "--files", "--public", "--download-urls"}),
+        ("did update", {"--help", "--state"}),
+        ("did remove", {"--help"}),
+        ("record list", {"--help"}),
+        ("record add", {"--help", "--url", "--doi", "--record-id", "--meta"}),
+        ("record update", {"--help", "--url", "--doi", "--record-id", "--meta",
+                           "--clear-doi", "--clear-record-id", "--clear-meta",
+                           "--match-doi", "--match-record-id", "--match-url"}),
+        ("record remove", {"--help", "--match-doi", "--match-record-id", "--match-url"}),
     ])
     def test_opendata_cli_options(self, subcommand, expected_options):
-        exitcode, stdout, stderr = execute(f"rucio opendata did {subcommand} --help")
-        assert exitcode == 0
-        assert "ERROR" not in stderr.upper(), f"Command 'rucio opendata {subcommand} --help' failed with error: {stderr.strip()}"
-
-        options = self.extract_options(stdout)
-        assert options == expected_options, (
-            f"Subcommand '{subcommand}': expected options {expected_options}, got {options}"
-        )
+        exitcode, stdout, stderr = execute(f"rucio opendata {subcommand} --help")
+        assert exitcode == 0, f"Failed to get help for '{subcommand}': {stderr.strip()}"
+        assert "ERROR" not in stderr.upper()
+        assert self.extract_options(stdout) == expected_options
 
     def test_opendata_cli_show_download_urls_requires_files(self, mock_scope):
         name = did_name_generator(did_type="dataset")
@@ -1527,41 +1990,121 @@ class TestOpenDataCLI:
         )
 
     @skip_unsupported_dialect
-    def test_opendata_cli_update_delete(self, mock_scope, doi_factory, opendata_db_cleanup):
+    def test_opendata_cli_update_delete(self, mock_scope, opendata_db_cleanup):
         name = did_name_generator(did_type="dataset")
         opendata_db_cleanup(name)
+        did = f"{mock_scope}:{name}"
 
-        # Add Rucio DID
-        exitcode, _, stderr = execute(f"rucio did add {mock_scope}:{name}")
-        assert exitcode == 0, f"Failed to add DID: {stderr.strip()}"
+        exitcode, _, stderr = execute(f"rucio did add --type dataset {did}")
+        assert exitcode == 0, stderr
+        exitcode, _, stderr = execute(f"rucio opendata did add {did}")
+        assert exitcode == 0, stderr
 
-        # Add DID to Open Data
-        exitcode, _, stderr = execute(f"rucio opendata did add {mock_scope}:{name}")
-        assert exitcode == 0, f"Failed to add Open Data DID: {stderr.strip()}"
+        # OpenData DID updates now only support state transitions.
+        exitcode, _, stderr = execute(f"rucio opendata did update {did}")
+        assert exitcode != 0
+        assert "--state" in stderr
 
-        # Update the Record ID (using a hash of the name to avoid collisions)
-        record_id = abs(hash(name)) % 10 ** 8
-        exitcode, _, stderr = execute(f"rucio opendata did update {mock_scope}:{name} --record-id {record_id}")
-        assert exitcode == 0, f"Failed to update Open Data DID: {stderr.strip()}"
+        exitcode, _, stderr = execute(f"rucio did update {did} --close")
+        assert exitcode == 0, stderr
+        exitcode, _, stderr = execute(f"rucio opendata did update {did} --state public")
+        assert exitcode == 0, stderr
+        exitcode, _, stderr = execute(f"rucio opendata did update {did} --state suspended")
+        assert exitcode == 0, stderr
 
-        # Update the DOI
+    @skip_unsupported_dialect
+    @with_each_cli_renderer
+    def test_opendata_cli_record_crud(self, mock_scope, doi_factory, opendata_db_cleanup, file_config_mock):
+        name = did_name_generator(did_type="dataset")
+        opendata_db_cleanup(name)
+        did = f"{mock_scope}:{name}"
         doi = doi_factory()
-        exitcode, _, stderr = execute(f"rucio opendata did update {mock_scope}:{name} --doi {doi}")
-        assert exitcode == 0, f"Failed to update Open Data DID DOI: {stderr.strip()}"
+        new_doi = doi_factory()
+        record_id = 1_000_000_000 + time.time_ns() % 1_000_000_000
+        url = "https://opendata.cern.ch"
 
-        # Update the Open Data metadata
-        meta_json = '{"key": "value", "number": 123}'
-        exitcode, _, stderr = execute(f"rucio opendata did update {mock_scope}:{name} --meta '{meta_json}'")
-        assert exitcode == 0, f"Failed to update Open Data DID metadata: {stderr.strip()}"
+        exitcode, _, stderr = execute(f"rucio did add --type dataset {did}")
+        assert exitcode == 0, stderr
+        exitcode, _, stderr = execute(f"rucio opendata did add {did}")
+        assert exitcode == 0, stderr
+        try:
+            command = (f"rucio opendata record add {did} --url {url} --doi {doi} "
+                       f"--record-id {record_id} --meta '{{\"title\":\"Original\"}}'")
+            exitcode, stdout, stderr = execute(command)
+            assert exitcode == 0, stderr
+            record_uuid = json.loads(stdout)['id']
 
-        # Close the DID before state updates
-        exitcode, _, stderr = execute(f"rucio did update {mock_scope}:{name} --close")
-        assert exitcode == 0, f"Failed to close DID: {stderr.strip()}"
+            exitcode, stdout, stderr = execute(f"rucio opendata record list {did}")
+            assert exitcode == 0, stderr
+            records = json.loads(stdout)['records']
+            assert len(records) == 1
+            assert records[0]['id'] == record_uuid
+            assert records[0]['doi'] == doi
+            assert records[0]['record_id'] == record_id
 
-        # Update the state to public
-        exitcode, _, stderr = execute(f"rucio opendata did update {mock_scope}:{name} --state public")
-        assert exitcode == 0, f"Failed to update Open Data DID state to public: {stderr.strip()}"
+            # Updating metadata must not change either identifier.
+            exitcode, _, stderr = execute(
+                f"rucio opendata record update {did} {record_uuid} --meta '{{\"title\":\"Updated\"}}'"
+            )
+            assert exitcode == 0, stderr
 
-        # Update the state to suspended
-        exitcode, _, stderr = execute(f"rucio opendata did update {mock_scope}:{name} --state suspended")
-        assert exitcode == 0, f"Failed to update Open Data DID state to suspended: {stderr.strip()}"
+            # Select by current DOI, then clear it while preserving RecordID.
+            exitcode, _, stderr = execute(
+                f"rucio opendata record update {did} --match-doi {doi} --clear-doi"
+            )
+            assert exitcode == 0, stderr
+            exitcode, stdout, stderr = execute(f"rucio opendata record list {did}")
+            assert exitcode == 0, stderr
+            record = json.loads(stdout)['records'][0]
+            assert record['doi'] is None
+            assert record['record_id'] == record_id
+            assert record['meta'] == {'title': 'Updated'}
+
+            # Select by (portal URL, current RecordID), restore the DOI.
+            exitcode, _, stderr = execute(
+                f"rucio opendata record update {did} --match-record-id {record_id} "
+                f"--match-url {url} --doi {new_doi}"
+            )
+            assert exitcode == 0, stderr
+            # Now select by DOI to remove only the RecordID.
+            exitcode, _, stderr = execute(
+                f"rucio opendata record update {did} --match-doi {new_doi} --clear-record-id"
+            )
+            assert exitcode == 0, stderr
+            exitcode, stdout, stderr = execute(f"rucio opendata record list {did}")
+            assert exitcode == 0, stderr
+            record = json.loads(stdout)['records'][0]
+            assert record['doi'] == new_doi
+            assert record['record_id'] is None
+
+            # Remove by DOI; the UUID remains an optional alternative.
+            exitcode, _, stderr = execute(
+                f"rucio opendata record remove {did} --match-doi {new_doi}"
+            )
+            assert exitcode == 0, stderr
+            exitcode, stdout, stderr = execute(f"rucio opendata record list {did}")
+            assert exitcode == 0, stderr
+            assert json.loads(stdout)['records'] == []
+            exitcode, _, stderr = execute(f"rucio opendata did show {did}")
+            assert exitcode == 0, stderr
+        finally:
+            # The OpenData DID is still in DRAFT and can be safely unregistered.
+            execute(f"rucio opendata did remove {did}")
+
+    def test_opendata_cli_record_invalid_options(self, mock_scope):
+        did = f"{mock_scope}:{did_name_generator(did_type='dataset')}"
+        invalid_commands = [
+            f"rucio opendata record add {did} --url https://opendata.cern.ch",
+            f"rucio opendata record update {did} 123",
+            f"rucio opendata record update {did} 123 --doi abc --clear-doi",
+            f"rucio opendata record update {did} 123 --record-id 123 --clear-record-id",
+            f"rucio opendata record update {did} 123 --meta '{{\"a\":1}}' --clear-meta",
+            f"rucio opendata record add {did} --url https://opendata.cern.ch --doi abc --meta '[]'",
+            f"rucio opendata record update {did} --match-doi 10.1234/old --doi 10.1234/new --match-record-id 42 --match-url https://opendata.cern.ch",
+            f"rucio opendata record update {did} --match-record-id 42 --doi 10.1234/new",
+            f"rucio opendata record remove {did} --match-url https://opendata.cern.ch",
+            f"rucio opendata record remove {did} UUID --match-doi 10.1234/old",
+        ]
+        for command in invalid_commands:
+            exitcode, _, stderr = execute(command)
+            assert exitcode != 0, f"Invalid command unexpectedly succeeded: {command}"

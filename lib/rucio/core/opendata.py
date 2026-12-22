@@ -15,8 +15,8 @@
 import json
 import logging
 import time
-from re import fullmatch, match, search
-from typing import TYPE_CHECKING, Any, Optional, Union, cast
+from re import fullmatch, search
+from typing import TYPE_CHECKING, Any, Optional, cast
 from urllib.parse import urlparse
 from uuid import UUID
 
@@ -192,111 +192,6 @@ def list_opendata_dids(
     }
 
     return response
-
-
-def get_opendata_meta(
-        *,
-        scope: "InternalScope",
-        name: str,
-        session: "Session",
-) -> dict:
-    """
-    Retrieve the metadata associated with an Opendata DID.
-
-    Parameters:
-        scope: The scope of the Opendata DID.
-        name: The name of the Opendata DID.
-        session: SQLAlchemy session to use for the query.
-
-    Returns:
-        A dictionary containing the metadata for the specified Opendata DID.
-    """
-
-    query = select(
-        models.OpenDataMeta.meta,
-    ).where(
-        and_(
-            models.OpenDataMeta.name == name,
-            models.OpenDataMeta.scope == scope,
-        )
-    )
-
-    result = session.execute(query).mappings().fetchone()
-
-    if not result:
-        return {}
-    else:
-        return result["meta"]
-
-
-def get_opendata_doi(
-        *,
-        scope: "InternalScope",
-        name: str,
-        session: "Session",
-) -> Optional[str]:
-    """
-    Retrieve the DOI (Digital Object Identifier) associated with an Opendata DID.
-
-    Parameters:
-        scope: The scope of the Opendata DID.
-        name: The name of the Opendata DID.
-        session: SQLAlchemy session to use for the query.
-
-    Returns:
-        The DOI associated with the Opendata DID, or None if not found.
-    """
-
-    query = select(
-        models.OpenDataDOI.doi,
-    ).where(
-        and_(
-            models.OpenDataDOI.name == name,
-            models.OpenDataDOI.scope == scope,
-        )
-    )
-
-    result = session.execute(query).mappings().fetchone()
-
-    if not result:
-        return None
-    else:
-        return result["doi"]
-
-
-def get_opendata_record_id(
-        *,
-        scope: "InternalScope",
-        name: str,
-        session: "Session",
-) -> Optional[int]:
-    """
-    Retrieve the record ID associated with an Opendata DID.
-
-    Parameters:
-        scope: The scope of the Opendata DID.
-        name: The name of the Opendata DID.
-        session: SQLAlchemy session to use for the query.
-
-    Returns:
-        The Record ID associated with the Opendata DID, or None if not found.
-    """
-
-    query = select(
-        models.OpenDataRecord.record_id,
-    ).where(
-        and_(
-            models.OpenDataRecord.name == name,
-            models.OpenDataRecord.scope == scope,
-        )
-    )
-
-    result = session.execute(query).mappings().fetchone()
-
-    if not result:
-        return None
-    else:
-        return int(result["record_id"])
 
 
 def _is_eos_host(host: str) -> bool:
@@ -585,10 +480,7 @@ def get_opendata_did(
         name: str,
         state: Optional[OpenDataDIDState] = None,
         include_files: bool = True,
-        include_metadata: bool = False,
-        include_doi: bool = True,
         include_rule: bool = True,
-        include_record_id: bool = True,
         include_download_urls: bool = False,
         session: "Session",
 ) -> dict[str, Any]:
@@ -600,15 +492,15 @@ def get_opendata_did(
         name: The name of the DID.
         state: Filter by Opendata DID state.
         include_files: If True, include a list of associated files. Defaults to True.
-        include_metadata: If True, include extended metadata. Defaults to False.
-        include_doi: If True, include DOI (Digital Object Identifier) information. Defaults to True.
         include_rule: If True, include the Opendata replication rule. Defaults to True.
-        include_record_id: If True, include the record ID of the DID. Defaults to True.
         include_download_urls: If True, include download URLs for the files. Defaults to False.
         session: SQLAlchemy session to use for the query.
 
     Returns:
-        A dictionary containing info about the specified DID which include "scope", "name", "state", "meta" (if requested), etc.
+        A dictionary containing information about the OpenData DID, including
+        its scope, name, state, and external publication identifiers grouped
+        by portal URL in the "identifiers" field. Files and replication rule
+        information are included when requested.
     """
 
     query = select(
@@ -634,12 +526,11 @@ def get_opendata_did(
 
     result = dict(result)
 
-    if include_doi:
-        result["doi"] = get_opendata_doi(scope=scope, name=name, session=session)
-    if include_record_id:
-        result["record_id"] = get_opendata_record_id(scope=scope, name=name, session=session)
-    if include_metadata:
-        result["meta"] = get_opendata_meta(scope=scope, name=name, session=session)
+    result["identifiers"] = get_opendata_identifiers(
+        scope=scope,
+        name=name,
+        session=session,
+    )
     if include_rule:
         result["rule"] = _fetch_opendata_rule(scope=scope, name=name, session=session)
     if include_files:
@@ -825,22 +716,12 @@ def delete_opendata_did(
         raise exception.OpenDataInvalidState(
             f"OpenData entry '{scope}:{name}' not in a valid state for deletion. State: {result['state']}, expected: {OpenDataDIDState.DRAFT}")
 
-    # Explicitly remove dependent records before deleting the OpenData DID.
-    for model in (
-        models.OpenDataPortalRecord,
-        models.OpenDataDOI,
-        models.OpenDataRecord,
-        models.OpenDataMeta,
-    ):
-        stmt = delete(
-            model
-        ).where(
-            and_(
-                model.scope == scope,
-                model.name == name,
-            )
-        )
-        session.execute(stmt)
+    # Explicitly remove portal records before deleting the OpenData DID.
+    stmt = delete(models.OpenDataPortalRecord).where(
+        models.OpenDataPortalRecord.scope == scope,
+        models.OpenDataPortalRecord.name == name,
+    )
+    session.execute(stmt)
 
     delete_stmt = delete(models.OpenDataDid).where(
         and_(
@@ -914,116 +795,38 @@ def update_opendata_did(
         *,
         scope: "InternalScope",
         name: str,
-        state: Optional[OpenDataDIDState] = None,
-        meta: Optional[Union[dict, str]] = None,
-        doi: Optional[str] = None,
-        record_id: Optional[int] = None,
+        state: OpenDataDIDState,
         session: "Session",
 ) -> dict[str, Any]:
     """
-    Update an existing Opendata DID in the catalog.
+    Update the state of an existing OpenData DID.
+
+    External publication identifiers and metadata are managed separately
+    through the OpenData portal record operations.
 
     Parameters:
-        scope: The scope under which the DID is registered.
-        name: The name of the DID to be updated.
-        state: The new state to set for the DID.
-        meta: Metadata to update for the DID. Must be a valid JSON object or string.
-        doi: DOI to associate with the DID. Must be a valid DOI string (e.g., "10.1234/foo.bar").
-        record_id: The record ID of the DID to update. This can be used to cross-reference with external systems.
+        scope: Scope of the OpenData DID.
+        name: Name of the OpenData DID.
+        state: New state of the OpenData DID.
         session: SQLAlchemy session to use for the operation.
 
     Returns:
-        A dictionary containing the scope and name of the DID and details of the updates performed. (e.g., new/old state, new/old DOI, etc.)
-
-    Raises:
-        InputValidationError: If none of 'state', 'meta', or 'doi' are provided, or if the provided data is invalid.
-        OpenDataDataIdentifierNotFound: If the Opendata DID does not exist.
-        OpenDataInvalidStateUpdate: If the state update is not valid (e.g., trying to set DRAFT after PUBLIC).
-        ValueError: If there is an error during the update process.
+        A dictionary containing the previous and new state and, when
+        applicable, the replication rule information.
     """
+    if not _check_opendata_did_exists(
+            scope=scope, name=name, session=session
+    ):
+        raise exception.OpenDataDataIdentifierNotFound(
+            f"OpenData DID '{scope}:{name}' not found."
+        )
 
-    if not any(x is not None for x in [state, meta, doi, record_id]):
-        raise exception.InputValidationError(
-            "Either 'state', 'meta', 'doi', or 'record_id' must be provided to update the Opendata DID.")
-    if not _check_opendata_did_exists(scope=scope, name=name, session=session):
-        raise exception.OpenDataDataIdentifierNotFound(f"OpenData DID '{scope}:{name}' not found.")
-
-    result = {}
-
-    if state is not None:
-        result |= update_opendata_state(scope=scope, name=name, state=state, session=session)
-
-    if meta is not None:
-        result |= update_opendata_meta(scope=scope, name=name, meta=meta, session=session)
-
-    if doi is not None:
-        result |= update_opendata_doi(scope=scope, name=name, doi=doi, session=session)
-
-    if record_id is not None:
-        result |= update_opendata_record_id(scope=scope, name=name, record_id=record_id, session=session)
-
-    return result
-
-
-def update_opendata_meta(
-        *,
-        scope: "InternalScope",
-        name: str,
-        meta: Union[dict, str],
-        session: "Session",
-) -> dict[str, Any]:
-    """
-    Update the metadata associated with an Opendata DID.
-
-    Parameters:
-        scope: The scope under which the Opendata DID is registered.
-        name: The name of the Opendata DID.
-        meta: Metadata to update for the DID. Must be a valid JSON object or string.
-        session: SQLAlchemy session to use for the operation.
-
-    Returns:
-        A dictionary containing the scope, name, and updated metadata of the Opendata DID.
-
-    Raises:
-        InputValidationError: If 'meta' is not a dictionary or a valid JSON string.
-        OpenDataDataIdentifierNotFound: If the Opendata DID does not exist.
-        ValueError: If there is an error during the update or insert process.
-    """
-
-    if isinstance(meta, str):
-        try:
-            meta = json.loads(meta)
-        except ValueError as error:
-            raise exception.InputValidationError(f"Invalid JSON data: {error}")
-
-    if not isinstance(meta, dict):
-        raise exception.InputValidationError("'meta' must be a dictionary.")
-
-    try:
-        stmt = update(models.OpenDataMeta).where(
-            and_(
-                models.OpenDataMeta.scope == scope,
-                models.OpenDataMeta.name == name
-            )
-        ).values(meta=meta).execution_options(synchronize_session="fetch")
-        result = session.execute(stmt)
-
-        if result.rowcount == 0:
-            # If no rows were updated, insert a new row
-            insert_stmt = insert(models.OpenDataMeta).values(
-                scope=scope,
-                name=name,
-                meta=meta
-            )
-            result = session.execute(insert_stmt)
-
-        if result.rowcount == 0:
-            raise ValueError(f"Error inserting Opendata meta for DID '{scope}:{name}'.")
-
-    except DataError as error:
-        raise exception.InputValidationError(f"Invalid data: {error}")
-
-    return {"scope": scope, "name": name, "meta_new": meta}
+    return update_opendata_state(
+        scope=scope,
+        name=name,
+        state=state,
+        session=session,
+    )
 
 
 def _fetch_opendata_rule(scope: "InternalScope",
@@ -1220,156 +1023,6 @@ def update_opendata_state(
         raise exception.InputValidationError(f"Invalid data: {error}")
 
     return output
-
-
-def update_opendata_doi(
-        *,
-        scope: "InternalScope",
-        name: str,
-        doi: str,
-        session: "Session",
-) -> dict[str, Any]:
-    """
-    Update the DOI (Digital Object Identifier) associated with an Opendata DID.
-
-    Parameters:
-        scope: The scope under which the Opendata DID is registered.
-        name: The name of the Opendata DID.
-        doi: The new DOI to associate with the Opendata DID. Must be a valid DOI string.
-        session: SQLAlchemy session to use for the operation.
-
-    Returns:
-        A dictionary containing the scope, name, new DOI, and previous DOI of the Opendata DID.
-
-    Raises:
-        InputValidationError: If the provided DOI is not a valid string or does not match the expected format.
-        OpenDataDataIdentifierNotFound: If the Opendata DID does not exist.
-        ValueError: If there is an error during the update process.
-    """
-
-    if not _check_opendata_did_exists(scope=scope, name=name, session=session):
-        raise exception.OpenDataDataIdentifierNotFound(f"OpenData DID '{scope}:{name}' not found.")
-
-    if not isinstance(doi, str):
-        raise exception.InputValidationError("DOI must be a string.")
-    if not match(r'^10\.\d{4,9}/[-._;()/:A-Za-z0-9]+$', doi):
-        raise exception.InputValidationError("Invalid DOI format.")
-
-    # insert on the DOI table if it does not exist, otherwise update it
-    doi_before = session.execute(select(models.OpenDataDOI.doi).where(
-        and_(
-            models.OpenDataDOI.scope == scope,
-            models.OpenDataDOI.name == name
-        )
-    )).scalar()
-    if doi_before is None:
-        update_query = insert(models.OpenDataDOI).values(scope=scope, name=name, doi=doi)
-    else:
-        # TODO: do not freely prevent DOI updates? To be discussed
-        update_query = update(models.OpenDataDOI).where(
-            and_(
-                models.OpenDataDOI.scope == scope,
-                models.OpenDataDOI.name == name
-            )
-        ).values(doi=doi)
-
-    try:
-        result = session.execute(update_query)
-
-        if result.rowcount == 0:
-            raise ValueError(f"Error updating Opendata DOI for DID '{scope}:{name}'.")
-
-    except IntegrityError as error:
-        msg = str(error)
-
-        if (
-                search(r'ORA-00001: unique constraint \([^)]+\) violated', msg)
-                or search(r'UNIQUE constraint failed: dids_opendata_doi\.doi', msg)
-                or search(r'1062.*Duplicate entry.*for key', msg)
-                or search(r'duplicate key value violates unique constraint', msg)
-                or search(r'columns?.*not unique', msg)
-        ):
-            raise exception.OpenDataDuplicateDOI(doi=doi)
-
-        raise exception.OpenDataError()
-    except DataError as error:
-        raise exception.InputValidationError(f"Invalid data: {error}")
-
-    return {"scope": scope, "name": name, "doi_new": doi, "doi_old": doi_before}
-
-
-def update_opendata_record_id(
-        *,
-        scope: "InternalScope",
-        name: str,
-        record_id: int,
-        session: "Session",
-) -> dict[str, Any]:
-    """
-    Update the Record ID associated with an Opendata DID.
-
-    Parameters:
-        scope: The scope under which the Opendata DID is registered.
-        name: The name of the Opendata DID.
-        record_id: The new Record ID to associate with the Opendata DID. Must be a valid integer.
-        session: SQLAlchemy session to use for the operation.
-
-    Returns:
-        A dictionary containing the scope, name, new Record ID, and previous Record ID of the Opendata DID.
-
-    Raises:
-        InputValidationError: If the provided DOI is not a valid string or does not match the expected format.
-        OpenDataDataIdentifierNotFound: If the Opendata DID does not exist.
-        ValueError: If there is an error during the update process.
-    """
-
-    if not _check_opendata_did_exists(scope=scope, name=name, session=session):
-        raise exception.OpenDataDataIdentifierNotFound(f"OpenData DID '{scope}:{name}' not found.")
-
-    if not isinstance(record_id, int) or record_id < 0:
-        raise exception.InputValidationError("Record ID must be a non-negative integer.")
-
-    # insert on the table if it does not exist, otherwise update it
-    record_id_before = session.execute(select(models.OpenDataRecord.record_id).where(
-        and_(
-            models.OpenDataRecord.scope == scope,
-            models.OpenDataRecord.name == name
-        )
-    )).scalar()
-    if record_id_before is None:
-        update_query = insert(models.OpenDataRecord).values(scope=scope, name=name, record_id=record_id)
-    else:
-        update_query = update(models.OpenDataRecord).where(
-            and_(
-                models.OpenDataRecord.scope == scope,
-                models.OpenDataRecord.name == name
-            )
-        ).values(record_id=record_id)
-
-    try:
-        result = session.execute(update_query)
-
-        if result.rowcount == 0:
-            raise ValueError(f"Error updating Opendata Record ID for DID '{scope}:{name}'.")
-
-    except IntegrityError as error:
-        msg = str(error)
-
-        if (
-                search(r'ORA-00001: unique constraint \([^)]+\) violated', msg)
-                or search(r'UNIQUE constraint failed: dids_opendata_record\.record_id', msg)
-                or search(r'1062.*Duplicate entry.*for key', msg)
-                or search(r'duplicate key value violates unique constraint', msg)
-                or search(r'columns?.*not unique', msg)
-        ):
-            raise exception.OpenDataDuplicateRecordID(record_id=record_id)
-
-        raise exception.OpenDataError()
-
-    except DataError as error:
-        raise exception.InputValidationError(f"Invalid data: {error}")
-
-    return {"scope": scope, "name": name, "record_id_new": record_id, "record_id_old": record_id_before}
 
 
 def _validate_opendata_portal_record(

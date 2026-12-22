@@ -515,6 +515,19 @@ class TestOpenDataPortalRecordCore:
             for record in group
         )
 
+        # The OpenData DID response must expose grouped portal identifiers.
+        opendata_did = opendata.get_opendata_did(
+            **did,
+            include_files=False,
+            include_rule=False,
+            session=db_write_session,
+        )
+
+        assert opendata_did['identifiers'] == identifiers
+        assert 'doi' not in opendata_did
+        assert 'record_id' not in opendata_did
+        assert 'meta' not in opendata_did
+
         # Update identifiers and metadata without changing the UUID.
         new_doi = doi_factory()
 
@@ -586,6 +599,15 @@ class TestOpenDataPortalRecordCore:
             **did,
             session=db_write_session,
         ) == []
+
+        opendata_did = opendata.get_opendata_did(
+            **did,
+            include_files=False,
+            include_rule=False,
+            session=db_write_session,
+        )
+
+        assert opendata_did['identifiers'] == []
 
         with pytest.raises(OpenDataDataIdentifierNotFound):
             opendata.get_opendata_portal_records(

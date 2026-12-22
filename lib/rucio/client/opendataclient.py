@@ -27,6 +27,10 @@ if TYPE_CHECKING:
     from rucio.common.constants import OPENDATA_DID_STATE_LITERAL
 
 
+# An omitted update field is different from explicitly clearing it with None.
+_PORTAL_RECORD_UNSET = object()
+
+
 class OpenDataClient(BaseClient):
     opendata_public_base_url = "opendata/public"
     opendata_private_base_url = "opendata"
@@ -47,7 +51,6 @@ class OpenDataClient(BaseClient):
         Returns:
             The Opendata host URL.
         """
-
         if public and self.opendata_host_from_config is not None:
             return self.opendata_host_from_config
 
@@ -61,7 +64,6 @@ class OpenDataClient(BaseClient):
     ) -> dict[str, Any]:
         """
         Return a list of Opendata DIDs, optionally filtered by state and access type.
-
         Parameters:
             state: The state to filter DIDs by. If None, all states are included.
             public: If True, queries the public Opendata endpoint. Defaults to False.
@@ -73,7 +75,6 @@ class OpenDataClient(BaseClient):
             ValueError: If both `state` and `public=True` are provided.
             Exception: If the request fails or the server returns an error.
         """
-
         base_url = self.opendata_public_dids_base_url if public else self.opendata_private_dids_base_url
         path = '/'.join([base_url])
 
@@ -84,7 +85,6 @@ class OpenDataClient(BaseClient):
 
         if state is not None and public:
             raise ValueError('state and public cannot be provided at the same time.')
-
         url = build_url(self.get_opendata_host(public=public), path=path)
         r = self._send_request(url, method=HTTPMethod.GET, params=params)
         if r.status_code == codes.ok:
@@ -108,7 +108,6 @@ class OpenDataClient(BaseClient):
 
         Returns:
             True if the DID was successfully added to the Opendata catalog, otherwise raises an exception.
-
         Raises:
             Exception: If the request fails or the server returns an error.
         """
@@ -117,7 +116,6 @@ class OpenDataClient(BaseClient):
         url = build_url(self.get_opendata_host(public=False), path=path)
 
         r = self._send_request(url, method=HTTPMethod.POST)
-
         if r.status_code == codes.created:
             return True
         else:
@@ -132,7 +130,6 @@ class OpenDataClient(BaseClient):
     ) -> bool:
         """
         Remove an existing Opendata DID from the Opendata catalog.
-
         Parameters:
             scope: The scope under which the DID is registered.
             name: The name of the DID.
@@ -146,7 +143,6 @@ class OpenDataClient(BaseClient):
 
         path = '/'.join([self.opendata_private_dids_base_url, quote_plus(scope), quote_plus(name)])
         url = build_url(self.get_opendata_host(public=False), path=path)
-
         r = self._send_request(url, method=HTTPMethod.DELETE)
 
         if r.status_code == codes.no_content:
@@ -160,51 +156,22 @@ class OpenDataClient(BaseClient):
             *,
             scope: str,
             name: str,
-            state: Optional["OPENDATA_DID_STATE_LITERAL"] = None,
-            meta: Optional[dict] = None,
-            doi: Optional[str] = None,
-            record_id: Optional[int] = None,
+            state: "OPENDATA_DID_STATE_LITERAL",
     ) -> dict[str, Any]:
         """
-        Update an existing Opendata DID in the Opendata catalog.
+        Update the state of an existing OpenData DID.
 
         Parameters:
             scope: The scope under which the DID is registered.
             name: The name of the DID.
-            state: The new state to set for the DID.
-            meta: Metadata to update for the DID. Must be a valid JSON object.
-            doi: DOI to associate with the DID. Must be a valid DOI string (e.g., "10.1234/foo.bar") and unique across all DIDs.
-            record_id: The record ID of the DID to update. This can be used to cross-reference with external systems. Must be unique across all DIDs.
+            state: The new OpenData DID state.
 
         Returns:
-            True if the update was successful.
-
-        Raises:
-            ValueError: If none of 'meta', 'state', or 'doi' are provided.
-            Exception: If the request fails or the server returns an error.
+            A dictionary describing the state update.
         """
-
         path = '/'.join([self.opendata_private_dids_base_url, quote_plus(scope), quote_plus(name)])
         url = build_url(self.get_opendata_host(public=False), path=path)
-
-        if meta is None and state is None and doi is None and record_id is None:
-            raise ValueError("Either 'meta', 'state', 'doi' or 'record_id' must be provided.")
-
-        data: dict[str, Any] = {}
-
-        if meta is not None:
-            data['meta'] = meta
-
-        if state is not None:
-            data['state'] = state
-
-        if doi is not None:
-            data['doi'] = doi
-
-        if record_id is not None:
-            data['record_id'] = record_id
-
-        r = self._send_request(url, method=HTTPMethod.PUT, data=render_json(**data))
+        r = self._send_request(url, method=HTTPMethod.PUT, data=render_json(state=state))
 
         if r.status_code == codes.ok:
             return json.loads(r.content.decode('utf-8'))
@@ -218,44 +185,122 @@ class OpenDataClient(BaseClient):
             scope: str,
             name: str,
             include_files: bool = False,
-            include_metadata: bool = False,
-            include_doi: bool = True,
-            include_record_id: bool = True,
             include_download_urls: bool = False,
             public: bool = False,
     ) -> dict[str, Any]:
         """
-        Retrieve information about an OpenData DID (Data Identifier).
+        Retrieve information about an OpenData DID.
 
         Parameters:
             scope: The scope under which the DID is registered.
             name: The name of the DID.
-            include_files: If True, include a list of associated files. Defaults to False.
-            include_metadata: If True, include extended metadata. Defaults to False.
-            include_doi: If True, include DOI (Digital Object Identifier) information. Defaults to True.
-            include_record_id: If True, include the record ID of the DID. Defaults to True.
-            include_download_urls: If True, include download URLs for the files. Defaults to False.
-            public: If True, only return data if the DID is publicly accessible. Defaults to False.
+            include_files: If True, include associated files. Defaults to False.
+            include_download_urls: If True, include download URLs for the files.
+            public: If True, only return publicly accessible DIDs.
 
         Returns:
-            A dictionary containing metadata about the specified DID.
-            May include file list, extended metadata, and DOI details depending on the parameters.
+            A dictionary containing the DID and publication identifiers
+            grouped by portal URL in the "identifiers" field.
         """
-
         base_url = self.opendata_public_dids_base_url if public else self.opendata_private_dids_base_url
         path = '/'.join([base_url, quote_plus(scope), quote_plus(name)])
         url = build_url(self.get_opendata_host(public=public), path=path)
-
         r = self._send_request(url, method=HTTPMethod.GET, params={
             'files': 1 if include_files else 0,
-            'meta': 1 if include_metadata else 0,
-            'doi': 1 if include_doi else 0,
-            'record_id': 1 if include_record_id else 0,
             'download_urls': 1 if include_download_urls else 0,
         })
-
         if r.status_code == codes.ok:
             return json.loads(r.content.decode('utf-8'))
+        else:
+            exc_cls, exc_msg = self._get_exception(headers=r.headers, status_code=r.status_code, data=r.content)
+            raise exc_cls(exc_msg)
+
+    def get_opendata_portal_records(
+            self,
+            *,
+            scope: str,
+            name: str,
+    ) -> dict[str, Any]:
+        """List the publication records of an OpenData DID."""
+        path = '/'.join([self.opendata_private_dids_base_url, quote_plus(scope), quote_plus(name), 'records'])
+        url = build_url(self.get_opendata_host(public=False), path=path)
+        r = self._send_request(url, method=HTTPMethod.GET)
+        if r.status_code == codes.ok:
+            return json.loads(r.content.decode('utf-8'))
+        else:
+            exc_cls, exc_msg = self._get_exception(headers=r.headers, status_code=r.status_code, data=r.content)
+            raise exc_cls(exc_msg)
+
+    def add_opendata_portal_record(
+            self,
+            *,
+            scope: str,
+            name: str,
+            url: str,
+            doi: Optional[str] = None,
+            record_id: Optional[int] = None,
+            meta: Optional[dict] = None,
+    ) -> dict[str, Any]:
+        """Create a publication record with at least a DOI or RecordID."""
+        path = '/'.join([self.opendata_private_dids_base_url, quote_plus(scope), quote_plus(name), 'records'])
+        endpoint = build_url(self.get_opendata_host(public=False), path=path)
+        data = {'url': url}
+        if doi is not None:
+            data['doi'] = doi
+        if record_id is not None:
+            data['record_id'] = record_id
+        if meta is not None:
+            data['meta'] = meta
+        r = self._send_request(endpoint, method=HTTPMethod.POST, data=render_json(**data))
+        if r.status_code == codes.created:
+            return json.loads(r.content.decode('utf-8'))
+        else:
+            exc_cls, exc_msg = self._get_exception(headers=r.headers, status_code=r.status_code, data=r.content)
+            raise exc_cls(exc_msg)
+
+    def update_opendata_portal_record(
+            self,
+            *,
+            scope: str,
+            name: str,
+            record_uuid: str,
+            url: Any = _PORTAL_RECORD_UNSET,
+            doi: Any = _PORTAL_RECORD_UNSET,
+            record_id: Any = _PORTAL_RECORD_UNSET,
+            meta: Any = _PORTAL_RECORD_UNSET,
+    ) -> dict[str, Any]:
+        """Update selected publication fields; explicit None clears a value."""
+        data = {
+            key: value for key, value in (
+                ('url', url), ('doi', doi), ('record_id', record_id), ('meta', meta),
+            ) if value is not _PORTAL_RECORD_UNSET
+        }
+        if not data:
+            raise ValueError('At least one portal record field must be provided.')
+        path = '/'.join([self.opendata_private_dids_base_url, quote_plus(scope), quote_plus(name),
+                         'records', quote_plus(str(record_uuid))])
+        endpoint = build_url(self.get_opendata_host(public=False), path=path)
+        r = self._send_request(endpoint, method=HTTPMethod.PUT, data=render_json(**data))
+        if r.status_code == codes.ok:
+            return json.loads(r.content.decode('utf-8'))
+        else:
+            exc_cls, exc_msg = self._get_exception(headers=r.headers, status_code=r.status_code, data=r.content)
+            raise exc_cls(exc_msg)
+
+    def delete_opendata_portal_record(
+            self,
+            *,
+            scope: str,
+            name: str,
+            record_uuid: str,
+    ) -> bool:
+        """Remove one publication record without unregistering its DID."""
+        path = '/'.join([self.opendata_private_dids_base_url, quote_plus(scope), quote_plus(name),
+                         'records', quote_plus(str(record_uuid))])
+        endpoint = build_url(self.get_opendata_host(public=False), path=path)
+        r = self._send_request(endpoint, method=HTTPMethod.DELETE)
+        if r.status_code == codes.no_content:
+            return True
         else:
             exc_cls, exc_msg = self._get_exception(headers=r.headers, status_code=r.status_code, data=r.content)
             raise exc_cls(exc_msg)

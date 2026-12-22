@@ -11,16 +11,31 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-
 from flask import Blueprint, Flask, Response, request
 
 from rucio.common.constants import DEFAULT_VO, HTTPMethod
-from rucio.common.exception import AccessDenied, DataIdentifierNotFound, OpenDataDataIdentifierAlreadyExists, OpenDataDataIdentifierNotFound
+from rucio.common.exception import (
+    AccessDenied,
+    DataIdentifierNotFound,
+    InputValidationError,
+    OpenDataDataIdentifierAlreadyExists,
+    OpenDataDataIdentifierNotFound,
+    OpenDataDuplicateDOI,
+    OpenDataDuplicateRecordID,
+)
 from rucio.common.utils import render_json
 from rucio.core.opendata import validate_opendata_did_state
 from rucio.gateway import opendata
 from rucio.web.rest.flaskapi.authenticated_bp import AuthenticatedBlueprint
-from rucio.web.rest.flaskapi.v1.common import ErrorHandlingMethodView, check_accept_header_wrapper_flask, generate_http_error_flask, json_parameters, param_get, parse_scope_name, response_headers
+from rucio.web.rest.flaskapi.v1.common import (
+    ErrorHandlingMethodView,
+    check_accept_header_wrapper_flask,
+    generate_http_error_flask,
+    json_parameters,
+    param_get,
+    parse_scope_name,
+    response_headers,
+)
 
 
 class OpenDataView(ErrorHandlingMethodView):
@@ -33,7 +48,6 @@ class OpenDataView(ErrorHandlingMethodView):
             state = request.args.get("state", default=None) if not public else "PUBLIC"
             if state is not None:
                 state = validate_opendata_did_state(state)
-
             limit = request.args.get("limit", default=None, type=int)  # type: ignore
             offset = request.args.get("offset", default=None, type=int)  # type: ignore
             result = opendata.list_opendata_dids(limit=limit, offset=offset, state=state)
@@ -132,7 +146,6 @@ class OpenDataView(ErrorHandlingMethodView):
 
 
 class OpenDataDIDsView(ErrorHandlingMethodView):
-
     @staticmethod
     def get_helper(*, scope: str, name: str, public: bool) -> "Response":
         """
@@ -143,22 +156,14 @@ class OpenDataDIDsView(ErrorHandlingMethodView):
             state = request.args.get("state", default=None) if not public else "public"
             if state is not None:
                 state = validate_opendata_did_state(state)
-
             scope, name = parse_scope_name(f"{scope}/{name}", vo=vo)
             include_files = request.args.get("files", default="0").lower() == "1"
-            include_metadata = request.args.get("meta", default="0").lower() == "1"
-            include_doi = request.args.get("doi", default="1").lower() == "1"
-            include_record_id = request.args.get("record_id", default="1").lower() == "1"
             include_download_urls = request.args.get("download_urls", default="0").lower() == "1"
             result = opendata.get_opendata_did(scope=scope, name=name, vo=vo,
                                                state=state,
                                                include_files=include_files,
-                                               include_metadata=include_metadata,
-                                               include_doi=include_doi,
-                                               include_record_id=include_record_id,
                                                include_download_urls=include_download_urls,
                                                )
-
             result = render_json(**result)
             return Response(result, status=200, mimetype='application/json')
         except AccessDenied as error:
@@ -173,7 +178,7 @@ class OpenDataDIDsView(ErrorHandlingMethodView):
         """
         ---
         summary: Get Open Data DID Information
-        description: "Retrieves detailed Open Data information for the given scope and name. Supports optional query parameters to control the inclusion of files, metadata, and DOI information."
+        description: "Retrieves Open Data DID information, including publication identifiers grouped by portal URL. Supports optional file and download URL parameters."
         tags:
           - Open Data
         parameters:
@@ -199,30 +204,6 @@ class OpenDataDIDsView(ErrorHandlingMethodView):
               enum: ['0', '1']
             required: false
             style: form
-          - name: meta
-            in: query
-            description: "Whether to include metadata. '1' to include, '0' to exclude. Default is '0'."
-            schema:
-              type: string
-              enum: ['0', '1']
-            required: false
-            style: form
-          - name: doi
-            in: query
-            description: "Whether to include the Digital Object Identifier (DOI). '1' to include, '0' to exclude. Default is '1'."
-            schema:
-              type: string
-              enum: ['0', '1']
-            required: false
-            style: form
-          - name: record_id
-            in: query
-            description: "Whether to include the record ID. '1' to include, '0' to exclude. Default is '1'."
-            schema:
-              type: string
-              enum: ['0', '1']
-            required: false
-            style: form
           - name: download_urls
             in: query
             description: "Whether to include download URLs for the files. '1' to include, '0' to exclude. Default is '0'."
@@ -236,11 +217,12 @@ class OpenDataDIDsView(ErrorHandlingMethodView):
             description: "Optional state filter for the data identifier."
             schema:
               type: string
+              enum: [DRAFT, PUBLIC, SUSPENDED]
             required: false
             style: form
         responses:
           200:
-            description: "Successful retrieval of Open Data DID information. Additional fields are included depending on the query parameters."
+            description: "Open Data DID information with publication identifiers. Files and rules are returned when available/requested."
             content:
               application/json:
                 schema:
@@ -251,6 +233,7 @@ class OpenDataDIDsView(ErrorHandlingMethodView):
                     - state
                     - created_at
                     - updated_at
+                    - identifiers
                   properties:
                     scope:
                       type: string
@@ -263,19 +246,37 @@ class OpenDataDIDsView(ErrorHandlingMethodView):
                       type: string
                     updated_at:
                       type: string
-                    doi:
-                      type: string
-                      nullable: true
-                    record_id:
-                      type: integer
-                      nullable: true
+                    identifiers:
+                      type: array
+                      description: "External publication records grouped by portal URL."
+                      items:
+                        type: object
+                        required: [url, records]
+                        properties:
+                          url:
+                            type: string
+                            format: uri
+                          records:
+                            type: array
+                            items:
+                              type: object
+                              properties:
+                                id:
+                                  type: string
+                                  format: uuid
+                                doi:
+                                  type: string
+                                  nullable: true
+                                record_id:
+                                  type: integer
+                                  nullable: true
+                                meta:
+                                  type: object
+                                  nullable: true
+                                  additionalProperties: true
                     rule:
                       type: string
                       nullable: true
-                    meta:
-                      type: object
-                      description: "Included when meta=1."
-                      additionalProperties: true
                     files:
                       type: array
                       description: "Included when files=1."
@@ -321,45 +322,32 @@ class OpenDataDIDsView(ErrorHandlingMethodView):
                           type: number
                 examples:
                   default:
-                    summary: "Default response"
+                    summary: "Default response without publication records"
                     value:
                       scope: demo
                       name: demo-1
                       state: PUBLIC
                       created_at: "Mon, 19 Oct 2026 09:00:00 UTC"
                       updated_at: "Mon, 19 Oct 2026 10:00:00 UTC"
-                      doi: null
-                      record_id: null
+                      identifiers: []
                       rule: null
-                  with_files_and_metadata:
-                    summary: "Response with files and metadata"
-                    description: "Example response when files=1 and meta=1."
+                  with_publication:
+                    summary: "Response with an external publication"
                     value:
                       scope: demo
                       name: demo-1
                       state: PUBLIC
                       created_at: "Mon, 19 Oct 2026 09:00:00 UTC"
                       updated_at: "Mon, 19 Oct 2026 10:00:00 UTC"
-                      doi: null
-                      record_id: null
+                      identifiers:
+                        - url: "https://opendata.cern.ch"
+                          records:
+                            - id: "9b223b9c-6e9a-4b9e-8b5a-8d85caa1a191"
+                              doi: "10.1234/abcd.efgh"
+                              record_id: 123456
+                              meta:
+                                title: "Example Open Data dataset"
                       rule: null
-                      meta:
-                        title: "Example Open Data dataset"
-                      files:
-                        - scope: demo
-                          name: example.root
-                          bytes: 1024
-                          adler32: "00000001"
-                          uris:
-                            - "https://storage.example.org/data/example.root"
-                      files_summary:
-                        length: 1
-                        bytes: 1024
-                        extensions:
-                          - root
-                        replicas_missing: 0
-                        request_cache_hit: false
-                        request_time_elapsed_millis: 12.5
           401:
             description: "Access denied: Invalid authentication."
           404:
@@ -415,123 +403,75 @@ class OpenDataDIDsView(ErrorHandlingMethodView):
             return generate_http_error_flask(409, error)
         except Exception as error:
             return generate_http_error_flask(400, error)
-
         return Response(status=201, mimetype='application/json')
 
     def put(self, scope: str, name: str) -> "Response":
         """
         ---
-        summary: Update Open Data DID
-        description: "Updates the properties of an existing Open Data DID."
+        summary: Update Open Data DID state
+        description: "Updates only the state of an Open Data DID. Publication identifiers are managed using the records endpoints."
         tags:
           - Open Data
         parameters:
           - name: scope
             in: path
-            description: "The scope of the data identifier to be updated."
+            required: true
             schema:
               type: string
-            required: true
-            style: simple
           - name: name
             in: path
-            description: "The name of the data identifier to be updated."
+            required: true
             schema:
               type: string
-            required: true
-            style: simple
-          - name: body
-            in: body
-            description: "JSON object containing the fields to update: 'state', 'meta', and/or 'doi'."
-            required: false
-            content:
-              application/json:
-                schema:
-                  type: object
-                  properties:
-                    state:
-                      description: "New state for the DID."
-                      $ref: "#/components/schemas/OpenDataDIDState"
-                    meta:
-                      type: object
-                      description: "New metadata dictionary for the DID. Supports arbitrary JSON objects."
-                      example: {"key": "value", "another_key": "another_value"}
-                    doi:
-                      type: string
-                      description: "Digital Object Identifier (DOI) for the DID.
-                      example: '10.1234/abcd.efgh'."
-                    record_id:
-                      type: integer
-                      description: "Record ID for the DID."
-                      example: 123456
+        requestBody:
+          required: true
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [state]
+                additionalProperties: false
+                properties:
+                  state:
+                    type: string
+                    enum: [DRAFT, PUBLIC, SUSPENDED]
         responses:
           200:
-            description: "Open Data DID successfully updated. The response contains the fields affected by the update."
+            description: "State updated; response contains the old and new state and optional replication rule."
             content:
               application/json:
                 schema:
                   type: object
-                  required:
-                    - scope
-                    - name
+                  required: [state_old, state_new]
                   properties:
-                    scope:
-                      type: string
-                    name:
-                      type: string
                     state_old:
                       type: string
                       enum: [DRAFT, PUBLIC, SUSPENDED]
                     state_new:
                       type: string
                       enum: [DRAFT, PUBLIC, SUSPENDED]
-                    meta_new:
-                      type: object
-                      additionalProperties: true
-                    doi_old:
-                      type: string
-                      nullable: true
-                    doi_new:
-                      type: string
-                    record_id_old:
-                      type: integer
-                      nullable: true
-                    record_id_new:
-                      type: integer
                     rule:
+                      nullable: true
                       type: string
-                    comments:
-                      type: string
-                example:
-                  scope: demo
-                  name: demo-1
-                  state_old: DRAFT
-                  state_new: PUBLIC
           400:
-            description: "Invalid input or update parameters."
+            description: "Invalid request or state transition."
           401:
-            description: "Access denied: Invalid authentication."
+            description: "Access denied."
           404:
-            description: "Data Identifier not found."
+            description: "Open Data DID not found."
         """
         try:
-            scope, name = parse_scope_name(f"{scope}/{name}", request.environ.get("vo", DEFAULT_VO))
+            vo = request.environ.get("vo", DEFAULT_VO)
+            scope, name = parse_scope_name(f"{scope}/{name}", vo=vo)
             parameters = json_parameters()
-            state = param_get(parameters, 'state', default=None)
-            meta = param_get(parameters, 'meta', default=None)
-            doi = param_get(parameters, 'doi', default=None)
-            record_id = param_get(parameters, 'record_id', default=None)
-            if record_id is not None:
-                record_id = int(record_id)
+            if not isinstance(parameters, dict) or set(parameters) != {'state'}:
+                raise InputValidationError("Only 'state' can be updated on an OpenData DID.")
             result = opendata.update_opendata_did(
                 scope=scope,
                 name=name,
-                state=state,
-                meta=meta,
-                doi=doi,
-                record_id=record_id,
+                state=param_get(parameters, 'state'),
                 issuer=request.environ['issuer'],
-                vo=request.environ.get("vo", DEFAULT_VO),
+                vo=vo,
             )
         except AccessDenied as error:
             return generate_http_error_flask(401, error)
@@ -539,7 +479,6 @@ class OpenDataDIDsView(ErrorHandlingMethodView):
             return generate_http_error_flask(404, error)
         except Exception as error:
             return generate_http_error_flask(400, error)
-
         return Response(status=200, mimetype='application/json', response=render_json(**result))
 
     def delete(self, scope: str, name: str) -> "Response":
@@ -586,15 +525,240 @@ class OpenDataDIDsView(ErrorHandlingMethodView):
         return Response(status=204, mimetype='application/json')
 
 
+def _portal_record_error(error: Exception) -> "Response":
+    """Map portal-record errors consistently with the existing OpenData API."""
+    if isinstance(error, AccessDenied):
+        return generate_http_error_flask(401, error)
+    if isinstance(error, OpenDataDataIdentifierNotFound):
+        return generate_http_error_flask(404, error)
+    if isinstance(error, (OpenDataDuplicateDOI, OpenDataDuplicateRecordID)):
+        return generate_http_error_flask(409, error)
+    return generate_http_error_flask(400, error)
+
+
+class OpenDataPortalRecordsView(ErrorHandlingMethodView):
+    @check_accept_header_wrapper_flask(["application/json"])
+    def get(self, scope: str, name: str) -> "Response":
+        """
+        ---
+        summary: List Open Data publication records
+        tags:
+          - Open Data
+        parameters:
+          - {name: scope, in: path, required: true, schema: {type: string}}
+          - {name: name, in: path, required: true, schema: {type: string}}
+        responses:
+          200:
+            description: "A JSON object containing the publication records."
+            content:
+              application/json:
+                schema:
+                  type: object
+                  required: [records]
+                  properties:
+                    records:
+                      type: array
+                      items:
+                        type: object
+                        required: [id, url, doi, record_id, meta]
+                        properties:
+                          id: {type: string, format: uuid}
+                          url: {type: string, format: uri}
+                          doi: {type: string, nullable: true}
+                          record_id: {type: integer, nullable: true}
+                          meta: {type: object, nullable: true, additionalProperties: true}
+          404:
+            description: "Open Data DID not found."
+        """
+        try:
+            vo = request.environ.get("vo", DEFAULT_VO)
+            scope, name = parse_scope_name(f"{scope}/{name}", vo=vo)
+            records = opendata.get_opendata_portal_records(scope=scope, name=name, vo=vo)
+            return Response(render_json(records=records), status=200, mimetype='application/json')
+        except Exception as error:
+            return _portal_record_error(error)
+
+    def post(self, scope: str, name: str) -> "Response":
+        """
+        ---
+        summary: Add an Open Data publication record
+        tags:
+          - Open Data
+        parameters:
+          - {name: scope, in: path, required: true, schema: {type: string}}
+          - {name: name, in: path, required: true, schema: {type: string}}
+        requestBody:
+          required: true
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [url]
+                additionalProperties: false
+                description: "At least one of doi or record_id must be provided."
+                properties:
+                  url: {type: string, format: uri}
+                  doi: {type: string, nullable: true}
+                  record_id: {type: integer, nullable: true}
+                  meta: {type: object, nullable: true, additionalProperties: true}
+        responses:
+          201:
+            description: "Publication record created; response contains the full record, including its UUID."
+            content:
+              application/json:
+                schema:
+                  type: object
+                  required: [id, url, doi, record_id, meta]
+                  properties:
+                    id: {type: string, format: uuid}
+                    url: {type: string, format: uri}
+                    doi: {type: string, nullable: true}
+                    record_id: {type: integer, nullable: true}
+                    meta: {type: object, nullable: true, additionalProperties: true}
+          400:
+            description: "Invalid record fields."
+          401:
+            description: "Access denied."
+          404:
+            description: "Open Data DID not found."
+          409:
+            description: "DOI or portal RecordID already in use."
+        """
+        try:
+            vo = request.environ.get("vo", DEFAULT_VO)
+            scope, name = parse_scope_name(f"{scope}/{name}", vo=vo)
+            parameters = json_parameters()
+            if not isinstance(parameters, dict) or set(parameters) - {'url', 'doi', 'record_id', 'meta'}:
+                raise InputValidationError('Unknown portal record field.')
+            record = opendata.add_opendata_portal_record(
+                scope=scope,
+                name=name,
+                url=param_get(parameters, 'url'),
+                doi=parameters.get('doi'),
+                record_id=parameters.get('record_id'),
+                meta=parameters.get('meta'),
+                issuer=request.environ['issuer'],
+                vo=vo,
+            )
+            return Response(render_json(**record), status=201, mimetype='application/json')
+        except Exception as error:
+            return _portal_record_error(error)
+
+
+class OpenDataPortalRecordView(ErrorHandlingMethodView):
+    def put(self, scope: str, name: str, record_uuid: str) -> "Response":
+        """
+        ---
+        summary: Update an Open Data publication record
+        description: "Omitted fields remain unchanged. Explicit null clears DOI, RecordID, or metadata; at least one of DOI and RecordID must remain set."
+        tags:
+          - Open Data
+        parameters:
+          - {name: scope, in: path, required: true, schema: {type: string}}
+          - {name: name, in: path, required: true, schema: {type: string}}
+          - {name: record_uuid, in: path, required: true, schema: {type: string, format: uuid}}
+        requestBody:
+          required: true
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                minProperties: 1
+                properties:
+                  url: {type: string, format: uri}
+                  doi: {type: string, nullable: true}
+                  record_id: {type: integer, nullable: true}
+                  meta: {type: object, nullable: true, additionalProperties: true}
+        responses:
+          200:
+            description: "Updated publication record, including its unchanged UUID."
+            content:
+              application/json:
+                schema:
+                  type: object
+                  required: [id, url, doi, record_id, meta]
+                  properties:
+                    id: {type: string, format: uuid}
+                    url: {type: string, format: uri}
+                    doi: {type: string, nullable: true}
+                    record_id: {type: integer, nullable: true}
+                    meta: {type: object, nullable: true, additionalProperties: true}
+          400:
+            description: "Invalid update."
+          401:
+            description: "Access denied."
+          404:
+            description: "Open Data DID or publication record not found."
+          409:
+            description: "Identifier already in use."
+        """
+        try:
+            vo = request.environ.get("vo", DEFAULT_VO)
+            scope, name = parse_scope_name(f"{scope}/{name}", vo=vo)
+            parameters = json_parameters()
+            if not isinstance(parameters, dict) or not parameters or set(parameters) - {'url', 'doi', 'record_id', 'meta'}:
+                raise InputValidationError('Provide at least one valid portal record field.')
+            record = opendata.update_opendata_portal_record(
+                scope=scope,
+                name=name,
+                record_uuid=record_uuid,
+                issuer=request.environ['issuer'],
+                vo=vo,
+                **parameters,
+            )
+            return Response(render_json(**record), status=200, mimetype='application/json')
+        except Exception as error:
+            return _portal_record_error(error)
+
+    def delete(self, scope: str, name: str, record_uuid: str) -> "Response":
+        """
+        ---
+        summary: Delete an Open Data publication record
+        tags:
+          - Open Data
+        parameters:
+          - {name: scope, in: path, required: true, schema: {type: string}}
+          - {name: name, in: path, required: true, schema: {type: string}}
+          - {name: record_uuid, in: path, required: true, schema: {type: string, format: uuid}}
+        responses:
+          204:
+            description: "Publication record removed."
+          401:
+            description: "Access denied."
+          404:
+            description: "Open Data DID or publication record not found."
+        """
+        try:
+            vo = request.environ.get("vo", DEFAULT_VO)
+            scope, name = parse_scope_name(f"{scope}/{name}", vo=vo)
+            opendata.delete_opendata_portal_record(
+                scope=scope,
+                name=name,
+                record_uuid=record_uuid,
+                issuer=request.environ['issuer'],
+                vo=vo,
+            )
+            return Response(status=204, mimetype='application/json')
+        except Exception as error:
+            return _portal_record_error(error)
+
+
 def blueprint() -> "Blueprint":
     bp = AuthenticatedBlueprint("opendata", __name__, url_prefix="/opendata")
 
     opendata_view = OpenDataView.as_view("opendata")
     bp.add_url_rule("/dids", view_func=opendata_view, methods=[HTTPMethod.GET.value])
-
     opendata_did_view = OpenDataDIDsView.as_view("opendata_did")
     bp.add_url_rule("/dids/<scope>/<name>", view_func=opendata_did_view,
                     methods=[HTTPMethod.GET.value, HTTPMethod.POST.value, HTTPMethod.PUT.value, HTTPMethod.DELETE.value])
+
+    portal_records_view = OpenDataPortalRecordsView.as_view("opendata_portal_records")
+    bp.add_url_rule("/dids/<scope>/<name>/records", view_func=portal_records_view,
+                    methods=[HTTPMethod.GET.value, HTTPMethod.POST.value])
+    portal_record_view = OpenDataPortalRecordView.as_view("opendata_portal_record")
+    bp.add_url_rule("/dids/<scope>/<name>/records/<record_uuid>", view_func=portal_record_view,
+                    methods=[HTTPMethod.PUT.value, HTTPMethod.DELETE.value])
 
     bp.after_request(response_headers)
 
