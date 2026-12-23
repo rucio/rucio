@@ -864,7 +864,11 @@ def add_rse_attribute(
     :param session: The database session in use.
 
     :returns: True is successful
+    :raises InvalidValueForKey: If supported_checksums names an unknown checksum.
     """
+    if key == CHECKSUM_KEY:
+        _validate_checksum_support_attribute(value)
+
     try:
         new_rse_attr = models.RSEAttrAssociation(rse_id=rse_id, key=key, value=value)
         new_rse_attr = session.merge(new_rse_attr)
@@ -1163,7 +1167,7 @@ def get_rse_supported_checksums_from_attributes(rse_attributes: dict[str, Any]) 
 def parse_checksum_support_attribute(checksum_attribute: str) -> list[str]:
     """
     Parse the checksum support RSE attribute.
-    :param checksum_attribute: The value of the RSE attribute storing the checksum value
+    :param checksum_attribute: The value of the RSE attribute storing the checksum value. Case is ignored.
 
     :returns: The list of checksums supported by the selected RSE.
               If the list is empty (aka attribute is not set) it returns all the default checksums.
@@ -1173,12 +1177,27 @@ def parse_checksum_support_attribute(checksum_attribute: str) -> list[str]:
     if not checksum_attribute:
         return GLOBALLY_SUPPORTED_CHECKSUMS
 
-    supported_checksum_list = [c.strip() for c in checksum_attribute.split(',') if c.strip()]
+    supported_checksum_list = [c.strip().lower() for c in checksum_attribute.split(',') if c.strip()]
 
     if 'none' in supported_checksum_list:
         return []
     else:
         return supported_checksum_list
+
+
+def _validate_checksum_support_attribute(checksum_attribute: Union[bool, str]) -> None:
+    """
+    Check that the checksum support RSE attribute only names checksums known to Rucio, or 'none'.
+    :param checksum_attribute: The value of the RSE attribute storing the checksum value. Case is ignored.
+
+    :raises InvalidValueForKey: If the value is not a string or names an unknown checksum.
+    """
+    allowed = [*GLOBALLY_SUPPORTED_CHECKSUMS, 'none']
+    if isinstance(checksum_attribute, str):
+        names = [c.strip().lower() for c in checksum_attribute.split(',') if c.strip()]
+        if all(name in allowed for name in names):
+            return
+    raise exception.InvalidValueForKey(f"'{checksum_attribute}' is not a valid value for {CHECKSUM_KEY}. Use a comma-separated list of: {', '.join(allowed)}")
 
 
 @transactional_session
