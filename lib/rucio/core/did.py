@@ -2152,20 +2152,30 @@ def get_metadata_bulk(
             unique_dids.append((did['scope'], did['name']))
             parent_list.append([(did['scope'], did['name']), ])
 
+        unique_dids_set = set(unique_dids)
+        entries_by_tip = {}
+        for entry in parent_list:
+            entries_by_tip.setdefault(entry[-1], []).append(entry)
         while parents and depth < 20:
             parents = []
+            parents_set = set()
             for did in list_parent_dids_bulk(dids, session=session):
                 scope = did['scope']
                 name = did['name']
                 child_scope = did['child_scope']
                 child_name = did['child_name']
-                if (scope, name) not in unique_dids:
-                    unique_dids.append((scope, name))
-                if (scope, name) not in parents:
-                    parents.append((scope, name))
-                for entry in parent_list:
-                    if entry[-1] == (child_scope, child_name):
-                        entry.append((scope, name))
+                parent_key = (scope, name)
+                if parent_key not in unique_dids_set:
+                    unique_dids_set.add(parent_key)
+                    unique_dids.append(parent_key)
+                if parent_key not in parents_set:
+                    parents_set.add(parent_key)
+                    parents.append(parent_key)
+                matched = entries_by_tip.pop((child_scope, child_name), None)
+                if matched:
+                    for entry in matched:
+                        entry.append(parent_key)
+                    entries_by_tip.setdefault(parent_key, []).extend(matched)
             dids = [{'scope': did[0], 'name': did[1]} for did in parents]
             depth += 1
         unique_dids = [{'scope': did[0], 'name': did[1]} for did in unique_dids]
