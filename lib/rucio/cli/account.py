@@ -202,7 +202,7 @@ def limit_list(ctx: click.Context, account_name: str, rse: Optional[str]):
     if ctx.obj.use_rich:
         table1 = RichUtils.generate_table(table_data, headers=['RSE', 'USAGE', 'LIMIT', 'QUOTA LEFT'], col_alignments=['left', 'right', 'right', 'right'])
     else:
-        print(tabulate(table_data, tablefmt=ctx.obj.tablefmt, headers=['RSE', 'USAGE', 'LIMIT', 'QUOTA LEFT']))
+        print(tabulate(table_data, tablefmt=ctx.obj.tablefmt, headers=['RSE', 'USAGE', 'LIMIT', 'QUOTA LEFT'], disable_numparse=True, colalign=('left', 'right', 'right', 'right') if table_data else None))
 
     table_data = []
     usage = ctx.obj.client.get_global_account_usage(account=account_name)
@@ -215,7 +215,7 @@ def limit_list(ctx: click.Context, account_name: str, rse: Optional[str]):
     if ctx.obj.use_rich:
         table2 = RichUtils.generate_table(table_data, headers=['RSE EXPRESSION', 'USAGE', 'LIMIT', 'QUOTA LEFT'], col_alignments=['left', 'right', 'right', 'right'])
     else:
-        print(tabulate(table_data, tablefmt=ctx.obj.tablefmt, headers=['RSE EXPRESSION', 'USAGE', 'LIMIT', 'QUOTA LEFT']))
+        print(tabulate(table_data, tablefmt=ctx.obj.tablefmt, headers=['RSE EXPRESSION', 'USAGE', 'LIMIT', 'QUOTA LEFT'], disable_numparse=True, colalign=('left', 'right', 'right', 'right') if table_data else None))
 
     if ctx.obj.use_rich:
         ctx.obj.spinner.stop()
