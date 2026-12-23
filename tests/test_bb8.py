@@ -12,7 +12,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from contextlib import nullcontext
 from datetime import datetime, timedelta
+from unittest import mock
 
 import pytest
 
@@ -25,6 +27,7 @@ from rucio.core.rse import add_rse_attribute, fill_rse_expired, get_rse_usage, s
 from rucio.core.rse_expression_parser import REGION
 from rucio.core.rule import add_rule, delete_rule, get_rule, update_rule
 from rucio.daemons.abacus.rse import run as run_abacus
+from rucio.daemons.bb8 import bb8 as bb8_daemon
 from rucio.daemons.bb8.bb8 import run as bb8_run
 from rucio.daemons.bb8.common import rebalance_rule
 from rucio.daemons.judge.cleaner import rule_cleaner
@@ -271,3 +274,31 @@ def test_bb8_full_workflow(vo, root_account, jdoe_account, rse_factory, mock_sco
     for dataset in dsn:
         set_metadata(mock_scope, dataset, 'lifetime', -86400)
     undertaker.run(once=True)
+
+
+def test_bb8_stops_on_overlap_with_any_running_instance(monkeypatch):
+    """BB8 must stop when its RSEs overlap any running instance, not only the last one."""
+    expressions = {
+        'site=A': [{'rse': 'MOCK_A', 'id': 'a'}],
+        'site=B': [{'rse': 'MOCK_B', 'id': 'b'}],
+        'site=C': [{'rse': 'MOCK_C', 'id': 'c'}],
+    }
+    # Two BB8 instances are already running, on site=A and site=B
+    monkeypatch.setattr(bb8_daemon, 'list_payload_counts', lambda **kwargs: {'site=A': 1, 'site=B': 1})
+    monkeypatch.setattr(bb8_daemon, 'parse_expression', lambda expression, session=None: expressions[expression])
+    monkeypatch.setattr(bb8_daemon, 'db_session', lambda *args, **kwargs: nullcontext())
+    monkeypatch.setattr(bb8_daemon, 'config_get_float', lambda section, option, default=None: default)
+    rse_usage_mock = mock.Mock(side_effect=AssertionError('BB8 went on to rebalance RSEs another instance is rebalancing'))
+    monkeypatch.setattr(bb8_daemon, 'get_rse_usage', rse_usage_mock)
+
+    logger = mock.Mock()
+    heartbeat_handler = mock.Mock()
+    heartbeat_handler.live.return_value = (0, 1, logger)
+
+    # The new instance's expression covers MOCK_A, which the site=A instance is already rebalancing
+    expressions['site=A|site=C'] = expressions['site=A'] + expressions['site=C']
+    bb8_daemon.run_once(heartbeat_handler, rse_expression='site=A|site=C',
+                        move_subscriptions=False, use_dump=False, dry_run=True)
+
+    rse_usage_mock.assert_not_called()
+    assert any(call.args[1].startswith('Overlapping RSE expressions') for call in logger.call_args_list)

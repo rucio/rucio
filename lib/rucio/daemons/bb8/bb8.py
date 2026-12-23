@@ -122,15 +122,15 @@ def run_once(
             if rse_exp:
                 with db_session(DatabaseOperationType.READ) as session:
                     list_rses1 = [rse["rse"] for rse in parse_expression(rse_exp, session=session)]
-        for rse in list_rses2:
-            if rse in list_rses1:
-                logger(
-                    logging.WARNING,
-                    "Overlapping RSE expressions %s vs %s. Stopping",
-                    rse_exp,
-                    rse_expression,
-                )
-                return must_sleep
+                for rse in list_rses2:
+                    if rse in list_rses1:
+                        logger(
+                            logging.WARNING,
+                            "Overlapping RSE expressions %s vs %s. Stopping",
+                            rse_exp,
+                            rse_expression,
+                        )
+                        return must_sleep
 
         logger(logging.INFO, "Will process rebalancing on %s", rse_expression)
         worker_number, total_workers, logger = heartbeat_handler.live()
