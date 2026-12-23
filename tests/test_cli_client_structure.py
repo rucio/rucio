@@ -328,6 +328,26 @@ def test_account_limit_list_robot_infinite_limit(monkeypatch):
     assert 'e+' not in result.output
 
 
+@pytest.mark.parametrize('local_limits, global_limits', [(True, False), (False, True), (False, False)])
+def test_account_limit_list_robot_empty_table(monkeypatch, local_limits, global_limits):
+    """--robot prints the header of a limit table without any rows"""
+    limit = {'bytes': 1, 'bytes_limit': 150000000000000, 'bytes_remaining': 149999999999999}
+
+    class FakeClient:
+        def get_local_account_usage(self, account, rse=None):
+            return [{'rse': 'RSE_A', **limit}] if local_limits else []
+
+        def get_global_account_usage(self, account):
+            return [{'rse_expression': 'RSE_A|RSE_B', **limit}] if global_limits else []
+
+    monkeypatch.setattr('rucio.cli.command.get_client', lambda args, logger: FakeClient())
+    monkeypatch.setattr('rucio.cli.utils.RichUtils.get_cli_config', lambda: 'tabulate')
+
+    result = CliRunner().invoke(rucio_cli, ['--robot', 'account', 'limit', 'list', 'jdoe'])
+    assert result.exit_code == 0, result.output
+    assert result.output.count('150000000000000') == local_limits + global_limits
+
+
 @pytest.mark.noparallel(reason='Changes config settings')
 @with_each_cli_renderer
 def test_config(file_config_mock):
