@@ -223,6 +223,18 @@ class TestDidMetaJSON:
         ).scalar_one()
         assert did_meta.did_type == DIDType.DATASET
 
+        # Existing rows created before the fix may still have a NULL type.
+        did_meta.did_type = None
+        db_write_session.flush()
+        set_metadata(
+            scope=mock_scope,
+            name=did_name,
+            key='json_type_test_update_%s' % generate_uuid(),
+            value='updated',
+            session=db_write_session,
+        )
+        assert did_meta.did_type == DIDType.DATASET
+
     @pytest.mark.dirty
     def test_get_metadata_bulk(self, mock_scope, root_account):
         skip_without_json()
