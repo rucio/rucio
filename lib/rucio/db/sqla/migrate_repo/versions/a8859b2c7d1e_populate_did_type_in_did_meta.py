@@ -24,13 +24,18 @@ down_revision = '1bd076539b6e'
 
 def upgrade():
     """Upgrade the database to this revision."""
-    if context.get_context().dialect.name in ['oracle', 'mysql', 'postgresql']:
+    dialect = context.get_context().dialect.name
+    if dialect in ['oracle', 'mysql', 'postgresql']:
         schema = context.get_context().version_table_schema
         schema = f'{schema}.' if schema else ''
+        if dialect == 'postgresql':
+            did_type = 'dids.did_type::text::"DID_META_DID_TYPE_CHK"'
+        else:
+            did_type = 'dids.did_type'
         execute(
             f'UPDATE {schema}did_meta '
             f'SET did_type = ('
-            f'    SELECT dids.did_type FROM {schema}dids '
+            f'    SELECT {did_type} FROM {schema}dids '
             f'    WHERE dids.scope = did_meta.scope AND dids.name = did_meta.name'
             f') '
             f'WHERE did_type IS NULL'
