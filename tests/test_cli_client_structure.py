@@ -681,6 +681,12 @@ def test_rse(rucio_client, file_config_mock):
     assert "ERROR" not in err
     assert rse_name in out
 
+    cmd = f"rucio rse list --rses {rse_name} --csv"
+    exitcode, out, err = execute_cli(cmd)
+    assert exitcode == 0
+    assert "ERROR" not in err
+    assert out.split() == [rse_name]
+
     cmd = f"rucio rse show {rse_name}"
     exitcode, out, err = execute_cli(cmd)
     assert exitcode == 0
