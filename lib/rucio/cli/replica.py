@@ -66,7 +66,6 @@ def replica_list():
 @click.option("--no-resolve-archives", is_flag=True, default=False, help="Do not resolve archives which may contain the files", required=False)
 @click.option("--sort", help="Replica sort algorithm. Available options: geoip (default), random")
 @click.option("--rses", "--rse-exp", "rses", help="The RSE filter expression")
-@click.option("--human", default=True, hidden=True)
 @click.pass_context
 def list_(
     ctx: click.Context,
@@ -80,8 +79,7 @@ def list_(
     metalink: bool,
     no_resolve_archives: bool,
     sort: Optional[Literal['geoip', 'random']],
-    rses: Optional[str],
-    human: bool) -> None:
+    rses: Optional[str]) -> None:
     """List the replicas of a DID and its PFNs. By default, only available replicas are shown."""
     if missing:
         all_states = True
@@ -201,9 +199,9 @@ def list_(
                     if resolved_rses:
                         for selected_rse in resolved_rses:
                             if rse == selected_rse:
-                                table_data.append([replica['scope'], replica['name'], sizefmt(replica['bytes'], human), replica['adler32'], rse_string])
+                                table_data.append([replica['scope'], replica['name'], sizefmt(replica['bytes'], not ctx.obj.robot), replica['adler32'], rse_string])
                     else:
-                        table_data.append([replica['scope'], replica['name'], sizefmt(replica['bytes'], human), replica['adler32'], rse_string])
+                        table_data.append([replica['scope'], replica['name'], sizefmt(replica['bytes'], not ctx.obj.robot), replica['adler32'], rse_string])
 
         if ctx.obj.use_rich:
             table = RichUtils.generate_table(table_data, headers=header, col_alignments=['left', 'left', 'right', 'left', 'left'])
