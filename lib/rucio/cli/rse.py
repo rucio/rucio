@@ -41,8 +41,10 @@ def list_(ctx: click.Context, rses: Optional[str], csv: bool) -> None:
 
     rse_list = ctx.obj.client.list_rses(rses)
     if csv:
+        if ctx.obj.use_rich:
+            ctx.obj.spinner.stop()
         print(*(rse['rse'] for rse in rse_list), sep='\n')
-    if ctx.obj.use_rich:
+    elif ctx.obj.use_rich:
         table = RichUtils.generate_table([[rse['rse']] for rse in sorted(rse_list, key=lambda elem: elem['rse'])], headers=['RSE'], col_alignments=['left'])
         ctx.obj.spinner.stop()
         RichUtils.print_output(table, console=ctx.obj.console, no_pager=ctx.obj.no_pager)
