@@ -589,6 +589,14 @@ def test_replica(mock_scope, rucio_client, did_factory, rse_factory, file_config
     assert "ERROR" not in err
     assert exitcode == 0
     assert name in out
+    assert "1.000 B" in out
+
+    cmd = f"rucio --robot replica list file {scope}:{name}"
+    exitcode, out, err = execute_cli(cmd)
+    assert "ERROR" not in err
+    assert exitcode == 0
+    assert name in out
+    assert "1.000 B" not in out
 
     cmd = f"rucio replica list file {scope}:{name} --pfns --rses {mock_rse}"
     exitcode, out, err = execute_cli(cmd)
