@@ -81,7 +81,8 @@ class JSONDidMeta(DidMetaPlugin):
             and_(models.DataIdentifier.scope == scope,
                  models.DataIdentifier.name == name)
         )
-        if session.execute(stmt).one_or_none() is None:
+        did = session.execute(stmt).scalar_one_or_none()
+        if did is None:
             raise exception.DataIdentifierNotFound("Data identifier '%s:%s' not found" % (scope, name))
 
         stmt = select(
@@ -95,6 +96,9 @@ class JSONDidMeta(DidMetaPlugin):
             # Add metadata column to new table (if not already present)
             row_did_meta = models.DidMeta(scope=scope, name=name)
             row_did_meta.save(session=session, flush=False)
+
+        # Keep the indexed DID type in sync with the canonical DID record.
+        row_did_meta.did_type = did.did_type
 
         existing_meta = {}
         if hasattr(row_did_meta, 'meta'):

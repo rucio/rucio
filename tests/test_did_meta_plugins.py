@@ -16,7 +16,7 @@ from copy import deepcopy
 from datetime import datetime
 
 import pytest
-from sqlalchemy import update
+from sqlalchemy import select, update
 
 from rucio.client.didclient import DIDClient
 from rucio.common.exception import KeyNotFound
@@ -27,6 +27,7 @@ from rucio.core.did_meta_plugins.elasticsearch_meta import ElasticDidMeta
 from rucio.core.did_meta_plugins.mongo_meta import MongoDidMeta
 from rucio.core.did_meta_plugins.postgres_meta import ExternalPostgresJSONDidMeta
 from rucio.db.sqla import models
+from rucio.db.sqla.constants import DIDType
 from rucio.db.sqla.util import json_implemented
 from rucio.tests.common import did_name_generator, skip_rse_tests_with_accounts
 
@@ -192,6 +193,47 @@ class TestDidMetaJSON:
 
         meta = get_metadata(scope=mock_scope, name=did_name, plugin='JSON')
         assert meta[meta_key] == meta_value
+
+    @pytest.mark.dirty
+    def test_set_metadata_populates_did_type(self, mock_scope, root_account, db_write_session):
+        """JSON metadata rows store the type of their associated DID."""
+        skip_without_json()
+
+        did_name = did_name_generator('dataset')
+        add_did(
+            scope=mock_scope,
+            name=did_name,
+            did_type='DATASET',
+            account=root_account,
+            session=db_write_session,
+        )
+        set_metadata(
+            scope=mock_scope,
+            name=did_name,
+            key='json_type_test_%s' % generate_uuid(),
+            value='value',
+            session=db_write_session,
+        )
+
+        did_meta = db_write_session.execute(
+            select(models.DidMeta).where(
+                models.DidMeta.scope == mock_scope,
+                models.DidMeta.name == did_name,
+            )
+        ).scalar_one()
+        assert did_meta.did_type == DIDType.DATASET
+
+        # Existing rows created before the fix may still have a NULL type.
+        did_meta.did_type = None
+        db_write_session.flush()
+        set_metadata(
+            scope=mock_scope,
+            name=did_name,
+            key='json_type_test_update_%s' % generate_uuid(),
+            value='updated',
+            session=db_write_session,
+        )
+        assert did_meta.did_type == DIDType.DATASET
 
     @pytest.mark.dirty
     def test_get_metadata_bulk(self, mock_scope, root_account):
