@@ -356,7 +356,7 @@ class UploadClient:
             rse = self.rse_expressions.setdefault(rse_expression, _pick_random_rse(rse_expression))
 
             if not self.rses.get(rse):
-                rse_settings = self.rses.setdefault(rse, rsemgr.get_rse_info(rse, vo=self.client.vo))
+                rse_settings = self.rses.setdefault(rse, self.client.get_rse(rse))
                 if not ignore_availability and rse_settings['availability_write'] != 1:
                     raise RSEWriteBlocked('%s is not available for writing. No actions have been taken' % rse)
 

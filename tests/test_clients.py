@@ -12,12 +12,14 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import logging
 from datetime import datetime, timedelta
+from unittest.mock import MagicMock
 
 import pytest
 
 from rucio.common.constants import HTTPMethod
-from rucio.common.exception import CannotAuthenticate, ClientProtocolNotFound, ClientProtocolNotSupported, MissingClientParameter, RucioException
+from rucio.common.exception import CannotAuthenticate, ClientProtocolNotFound, ClientProtocolNotSupported, MissingClientParameter, NoFilesDownloaded, RSENotFound, RucioException
 from rucio.common.utils import execute
 from rucio.tests.common import remove_config, skip_outside_gh_actions
 from tests.mocks.mock_http_server import MockServer
@@ -324,3 +326,25 @@ class TestRucioClients:
 
         # rule
         assert list(client.list_replication_rules()) is not None
+
+
+def test_upload_download_get_rse_from_given_client(tmp_path):
+    """ CLIENTS (UPLOAD, DOWNLOAD): RSE settings are requested with the given client, not with a new one from rucio.cfg."""
+    from rucio.client.downloadclient import DownloadClient
+    from rucio.client.uploadclient import UploadClient
+
+    local_file = tmp_path / 'file'
+    local_file.write_text('content')
+    client = MagicMock(account='not_in_config', vo='def', auth_token='token')
+    client.list_rses.return_value = [{'rse': 'MOCK'}]
+    client.list_scopes.return_value = ['mock']
+    client.get_rse.side_effect = RSENotFound
+
+    with pytest.raises(RSENotFound):
+        UploadClient(client, logger=logging.getLogger()).upload([{'path': str(local_file), 'rse': 'MOCK', 'did_scope': 'mock'}])
+    client.get_rse.assert_called_once_with('MOCK')
+
+    client.get_rse.reset_mock()
+    with pytest.raises(NoFilesDownloaded):
+        DownloadClient(client, logger=logging.getLogger(), tracing=False).download_pfns([{'pfn': 'file://localhost/file', 'did': 'mock:file', 'rse': 'MOCK', 'base_dir': str(tmp_path)}])
+    client.get_rse.assert_called_with('MOCK')

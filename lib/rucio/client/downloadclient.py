@@ -45,7 +45,7 @@ if TYPE_CHECKING:
     from xmlrpc.client import ServerProxy as RPCServerProxy
 
     from rucio.common.constants import SORTING_ALGORITHMS_LITERAL
-    from rucio.common.types import LoggerFunction
+    from rucio.common.types import LoggerFunction, RSESettingsDict
 
 
 @enum.unique
@@ -195,6 +195,7 @@ class DownloadClient:
 
         self.is_human_readable = True
         self.client = client if client else Client()
+        self.rses: dict[str, Any] = {}
         # if token should be used, use only JWT tokens
         self.auth_token = self.client.auth_token if len(self.client.auth_token.split(".")) == 3 else None
 
@@ -243,6 +244,17 @@ class DownloadClient:
                 logger=self.logger,
             )
         )
+
+    def _get_rse_settings(self, rse: str) -> "RSESettingsDict":
+        """
+        Get the settings of an RSE, using the client this object was created with.
+
+        :param rse: the name of the RSE
+        :returns: the RSE settings, cached after the first request
+        """
+        if rse not in self.rses:
+            self.rses[rse] = self.client.get_rse(rse)
+        return self.rses[rse]
 
     def download_pfns(
         self,
@@ -844,7 +856,7 @@ class DownloadClient:
             scheme = pfn.split(':')[0]
 
             try:
-                rse = rsemgr.get_rse_info(rse_name, vo=self.client.vo)
+                rse = self._get_rse_settings(rse_name)
             except RucioException as error:
                 logger(logging.WARNING, '%sCould not get info of RSE %s: %s' % (log_prefix, rse_name, error))
                 trace['stateReason'] = str(error)
@@ -1979,7 +1991,7 @@ class DownloadClient:
             if source['rse'] in checked_rses:
                 continue
             try:
-                rse_settings = rsemgr.get_rse_info(source['rse'], vo=self.client.vo)
+                rse_settings = self._get_rse_settings(source['rse'])
                 checked_rses.append(str(source['rse']))
             except RucioException as error:
                 self.logger(logging.DEBUG, 'Could not get info of RSE %s: %s' % (source['source'], error))
