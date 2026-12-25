@@ -26,6 +26,7 @@ from rucio.common.exception import (
     InvalidObject,
     InvalidPath,
     InvalidRSEExpression,
+    InvalidValueForKey,
     ReplicaNotFound,
     RSEAttributeNotFound,
     RSENotFound,
@@ -582,7 +583,7 @@ class Attributes(ErrorHandlingMethodView):
                   type: string
                   enum: ["Created"]
           400:
-            description: "Cannot decode json parameter dictionary"
+            description: "Cannot decode json parameter dictionary, or invalid attribute value"
           401:
             description: "Invalid Auth Token"
           404:
@@ -594,6 +595,8 @@ class Attributes(ErrorHandlingMethodView):
         value = param_get(parameters, 'value')
         try:
             add_rse_attribute(rse=rse, key=key, value=value, issuer=request.environ['issuer'], vo=request.environ['vo'])
+        except InvalidValueForKey as error:
+            return generate_http_error_flask(400, error)
         except AccessDenied as error:
             return generate_http_error_flask(401, error)
         except Duplicate as error:

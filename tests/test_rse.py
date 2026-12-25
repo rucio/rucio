@@ -19,7 +19,7 @@ from rucio.client.replicaclient import ReplicaClient
 from rucio.common import exception
 from rucio.common.checksum import CHECKSUM_KEY, GLOBALLY_SUPPORTED_CHECKSUMS
 from rucio.common.constants import RSE_BASE_SUPPORTED_PROTOCOL_OPERATIONS, RseAttr
-from rucio.common.exception import Duplicate, InputValidationError, InvalidObject, ResourceTemporaryUnavailable, RSEAttributeNotFound, RSENotFound, RSEOperationNotSupported, RSEProtocolNotSupported
+from rucio.common.exception import Duplicate, InputValidationError, InvalidObject, InvalidValueForKey, ResourceTemporaryUnavailable, RSEAttributeNotFound, RSENotFound, RSEOperationNotSupported, RSEProtocolNotSupported
 from rucio.core.account_limit import get_rse_account_usage, set_local_account_limit
 from rucio.core.did import add_did, attach_dids
 from rucio.core.distance import add_distance, delete_distances, get_distances, update_distances
@@ -320,6 +320,33 @@ def test_parse_checksum_support_attribute():
     assert parse_checksum_support_attribute('none,md5') == []
     assert parse_checksum_support_attribute('md5') == ['md5']
     assert parse_checksum_support_attribute('md5,adler32') == ['md5', 'adler32']
+    assert parse_checksum_support_attribute('ADLER32') == ['adler32']
+    assert parse_checksum_support_attribute('Md5, ADLER32') == ['md5', 'adler32']
+    assert parse_checksum_support_attribute('NONE') == []
+
+
+@pytest.mark.parametrize('value', ['adler32', 'ADLER32', 'Md5, Adler32', 'none', 'NONE', ''])
+def test_add_supported_checksums_valid(rse_factory, value):
+    _, rse_id = rse_factory.make_mock_rse()
+    add_rse_attribute(rse_id, CHECKSUM_KEY, value)
+    assert get_rse_attribute(rse_id, CHECKSUM_KEY, use_cache=False) == value
+
+
+@pytest.mark.parametrize('value', ['adler23', 'adler32,sha256', 'none,adler23', True])
+def test_add_supported_checksums_invalid(rse_factory, value):
+    _, rse_id = rse_factory.make_mock_rse()
+    add_rse_attribute(rse_id, CHECKSUM_KEY, 'md5')
+    with pytest.raises(InvalidValueForKey):
+        add_rse_attribute(rse_id, CHECKSUM_KEY, value)
+    assert get_rse_attribute(rse_id, CHECKSUM_KEY, use_cache=False) == 'md5'
+
+
+def test_add_supported_checksums_invalid_rest(rse_factory, rest_client, auth_token):
+    rse_name, _ = rse_factory.make_mock_rse()
+    response = rest_client.post(f'/rses/{rse_name}/attr/{CHECKSUM_KEY}', headers=headers(auth(auth_token)), json={'value': 'adler23'})
+    assert response.status_code == 400
+    assert response.headers.get('ExceptionClass') == 'InvalidValueForKey'
+    assert 'adler23' in response.headers.get('ExceptionMessage')
 
 
 @pytest.mark.parametrize("caches_mock", [{

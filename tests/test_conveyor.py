@@ -16,7 +16,7 @@ import threading
 import time
 from datetime import datetime, timedelta
 from tempfile import TemporaryDirectory
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 
 import pytest
@@ -51,7 +51,7 @@ from rucio.db.sqla import models
 from rucio.db.sqla.constants import DatabaseOperationType, LockState, ReplicaState, RequestState, RequestType, RSEType, RuleState
 from rucio.db.sqla.session import db_session
 from rucio.tests.common import skip_rse_tests_with_accounts
-from rucio.transfertool.fts3 import FTS3Transfertool
+from rucio.transfertool.fts3 import FTS3Transfertool, _path_checksum_validation_strategy, _pick_fts_checksum
 from tests.mocks.mock_http_server import MockServer
 from tests.ruciopytest import NoParallelGroups
 
@@ -1580,6 +1580,24 @@ def test_two_multihops_same_intermediate_rse(rse_factory, did_factory, root_acco
     assert dict_stats[rse2_id][rse1_id]['files_failed'] == 1
     assert dict_stats[rse2_id][rse1_id]['files_done'] == 1
     assert dict_stats[rse2_id][rse1_id]['bytes_done'] == 2
+
+
+@pytest.mark.parametrize('src_value, dst_value, strategy, expected', [
+    ('ADLER32', 'ADLER32', 'both', 'ADLER32:27d8051a'),
+    ('ADLER32', 'adler32', 'both', 'ADLER32:27d8051a'),
+    ('adler32', 'Md5', 'target', 'MD5:0cc175b9c0f1b6a831c399e269772661'),
+    ('adler32', 'NONE', 'source', 'ADLER32:27d8051a'),
+])
+def test_fts_checksum_ignores_setting_case(src_value, dst_value, strategy, expected):
+    """The case of supported_checksums must not stop the checksum from being sent to FTS"""
+    transfer = MagicMock()
+    transfer.src.rse.attributes = {'supported_checksums': src_value}
+    transfer.dst.rse.attributes = {'supported_checksums': dst_value}
+    transfer.rws.adler32 = '27d8051a'
+    transfer.rws.md5 = '0cc175b9c0f1b6a831c399e269772661'
+
+    assert _path_checksum_validation_strategy([transfer], logger=logging.log) == strategy
+    assert _pick_fts_checksum(transfer, path_strategy=strategy) == expected
 
 
 @skip_rse_tests_with_accounts
