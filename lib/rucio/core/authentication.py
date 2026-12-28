@@ -14,6 +14,7 @@
 
 import datetime
 import hashlib
+import logging
 import random
 import re
 import sys
@@ -306,9 +307,16 @@ def get_auth_token_ssh(
     # try all available SSH identities for the account with the provided signature
     match = False
     for identity in identities:
-        data = identity['identity'].split()[1]
-        data += '=' * ((4 - len(data) % 4) % 4)  # adding required padding
-        pub_k = paramiko.RSAKey(data=b64decode(data))
+        try:
+            key_type, data = identity['identity'].split()[:2]
+            if key_type != 'ssh-rsa':
+                logging.warning('Skipping unsupported SSH public key type %s for account %s', key_type, account)
+                continue
+            data += '=' * ((4 - len(data) % 4) % 4)  # adding required padding
+            pub_k = paramiko.RSAKey(data=b64decode(data))
+        except (ValueError, paramiko.SSHException):
+            logging.warning('Skipping unreadable SSH public key for account %s', account)
+            continue
         for challenge_token in active_challenge_tokens:
             if pub_k.verify_ssh_sig(str(challenge_token['token']).encode(),
                                     paramiko.Message(decoded_signature)):

@@ -18,9 +18,11 @@ from base64 import b64decode
 
 import pytest
 from paramiko import Message
+from sqlalchemy import delete
 
 from rucio.common.exception import CannotAuthenticate, Duplicate
 from rucio.common.utils import ssh_sign
+from rucio.core import authentication
 from rucio.core.authentication import strip_x509_proxy_attributes
 from rucio.core.identity import add_account_identity, del_account_identity
 from rucio.db.sqla import models
@@ -156,6 +158,55 @@ class TestAuthCoreGateway:
         assert result is None
 
         del_account_identity(PUBLIC_KEY, IdentityType.SSH, root_account)
+
+    @pytest.mark.parametrize('unusable_key', [
+        'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA',
+        'ssh-ed25519 ' + PUBLIC_KEY.split()[1],
+        ' ',
+        'ssh-rsa',
+        'ssh-rsa A',
+        'ssh-rsa !!!!',
+    ], ids=['unsupported', 'unsupported-label', 'blank', 'missing-data', 'invalid-base64', 'invalid-rsa'])
+    @pytest.mark.parametrize('with_rsa, valid_signature', [
+        (False, True),
+        (True, True),
+        (True, False),
+    ], ids=['unusable-only', 'mixed-keys', 'wrong-signature'])
+    def test_get_auth_token_ssh_skips_unusable_key(self, root_account, db_write_session, with_rsa, valid_signature, unusable_key, caplog, monkeypatch):
+        """AUTHENTICATION (CORE): Unusable keys do not interrupt RSA authentication."""
+        # Make the unusable key come first on every database backend.
+        original_select = authentication.select
+
+        def ordered_select(*entities):
+            statement = original_select(*entities)
+            if len(entities) == 1 and entities[0] is models.IdentityAccountAssociation:
+                statement = statement.order_by(models.IdentityAccountAssociation.identity)
+            return statement
+
+        monkeypatch.setattr(authentication, 'select', ordered_select)
+        session = db_write_session
+        transaction = session.begin_nested()
+        try:
+            # Isolate this account's keys without changing its persistent test setup.
+            session.execute(delete(models.IdentityAccountAssociation).where(
+                models.IdentityAccountAssociation.account == root_account,
+                models.IdentityAccountAssociation.identity_type == IdentityType.SSH,
+            ))
+            add_account_identity(unusable_key, IdentityType.SSH, root_account, email='test@example.org', session=session)
+            if with_rsa:
+                add_account_identity(PUBLIC_KEY, IdentityType.SSH, root_account, email='test@example.org', session=session)
+
+            challenge = authentication.get_ssh_challenge_token(account=root_account, appid='test', session=session)
+            signature = ssh_sign(PRIVATE_KEY, challenge['token'] if valid_signature else 'wrong-challenge')
+            result = authentication.get_auth_token_ssh(account=root_account, signature=signature, appid='test', session=session)
+
+            assert 'Skipping' in caplog.text
+            if with_rsa and valid_signature:
+                assert result is not None
+            else:
+                assert result is None
+        finally:
+            transaction.rollback()
 
     def test_invalid_padding(self, vo, root_account):
         """AUTHENTICATION (CORE): SSH RSA public key exchange (public key with invalid padding)."""
