@@ -12,12 +12,17 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from importlib import import_module
 from unittest.mock import patch
 
 import pytest
-from sqlalchemy import delete, select, text
+from alembic.migration import MigrationContext
+from alembic.operations import Operations
+from sqlalchemy import Column, MetaData, String, Table, delete, select, text
 from sqlalchemy import inspect as sa_inspect
+from sqlalchemy.exc import DataError
 from sqlalchemy.exc import TimeoutError as SQLATimeoutError
+from sqlalchemy.schema import CreateSchema
 
 from rucio.common.exception import DatabaseException, InputValidationError
 from rucio.common.utils import generate_uuid
@@ -34,6 +39,67 @@ def test_db_connection():
     else:
         session.execute(text('select 1'))
     session.close()
+
+
+@pytest.mark.parametrize('redirect_msg', [
+    None,
+    'https://example.org/authorize?state=test',
+    'x' * 4000,
+    'x' * (16 * 1024),
+    'é' * (8 * 1024),
+], ids=['null', 'short-message', 'old-limit', '16-kib-token', '16-kib-unicode'])
+def test_oauth_request_redirect_msg_round_trip(root_account, db_write_session, redirect_msg):
+    """DB (CORE): OAuth requests preserve short messages and large CLI tokens."""
+    session = db_write_session
+    transaction = session.begin_nested()
+    try:
+        state = generate_uuid()
+        models.OAuthRequest(account=root_account, state=state, redirect_msg=redirect_msg).save(session=session)
+        session.expire_all()
+        stored = session.execute(select(models.OAuthRequest.redirect_msg).where(models.OAuthRequest.state == state)).scalar_one()
+        assert stored == redirect_msg
+    finally:
+        transaction.rollback()
+
+
+def test_oauth_request_redirect_msg_migration(db_write_session):
+    """DB (CORE): A named-schema migration preserves messages and refuses lossy downgrade."""
+    connection = db_write_session.connection()
+    if connection.dialect.name != 'postgresql':
+        pytest.skip('This migration integration test uses PostgreSQL transactional DDL.')
+
+    transaction = connection.begin_nested()
+    try:
+        schema = f'Test_OAuth_{generate_uuid()[:12]}'
+        connection.execute(CreateSchema(schema))
+        table = Table('oauth_requests', MetaData(), Column('state', String(50), primary_key=True),
+                      Column('redirect_msg', String(4000)), schema=schema)
+        table.create(connection)
+        messages = {'null': None, 'short': 'existing-message', 'boundary': 'x' * 4000, 'unicode': 'é' * 1000}
+        connection.execute(table.insert(), [{'state': key, 'redirect_msg': value} for key, value in messages.items()])
+
+        migration = import_module('rucio.db.sqla.migrate_repo.versions.8c2f1a6d9b40_expand_oauth_redirect_msg')
+        migration_context = MigrationContext.configure(connection, opts={'version_table_schema': schema})
+        with Operations.context(migration_context), patch.object(migration.context, 'get_context', return_value=migration_context):
+            migration.upgrade()
+            assert dict(connection.execute(select(table.c.state, table.c.redirect_msg)).all()) == messages
+            assert sa_inspect(connection).get_columns('oauth_requests', schema=schema)[1]['nullable']
+
+            large_message = 'x' * (16 * 1024)
+            connection.execute(table.insert(), {'state': 'large', 'redirect_msg': large_message})
+            with pytest.raises(DataError):
+                with connection.begin_nested():
+                    migration.downgrade()
+            assert connection.execute(select(table.c.redirect_msg).where(table.c.state == 'large')).scalar_one() == large_message
+
+            connection.execute(table.delete().where(table.c.state == 'large'))
+            migration.downgrade()
+            assert dict(connection.execute(select(table.c.state, table.c.redirect_msg)).all()) == messages
+            columns = {column['name']: column for column in sa_inspect(connection).get_columns('oauth_requests', schema=schema)}
+            assert columns['redirect_msg']['type'].length == 4000
+            assert columns['redirect_msg']['nullable']
+    finally:
+        transaction.rollback()
 
 
 def test_config_poolclass():
