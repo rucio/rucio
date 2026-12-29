@@ -36,10 +36,10 @@ from rucio.common.exception import DuplicateFileTransferSubmission, TransferTool
 from rucio.common.policy import get_policy
 from rucio.common.stopwatch import Stopwatch
 from rucio.common.utils import APIEncoder, chunks, deep_merge_dict
+from rucio.core import token as token_core
 from rucio.core.monitor import MetricManager
-from rucio.core.oidc import request_token
 from rucio.core.request import get_source_rse, get_transfer_error
-from rucio.core.rse import determine_audience_for_rse, determine_scope_for_rse, get_rse_supported_checksums_from_attributes
+from rucio.core.rse import get_rse_supported_checksums_from_attributes
 from rucio.db.sqla.constants import RequestState
 from rucio.transfertool.fts3_plugins import FTS3TapeMetadataPlugin
 from rucio.transfertool.transfertool import TransferStatusReport, Transfertool, TransferToolBuilder
@@ -903,7 +903,13 @@ class FTS3Transfertool(Transfertool):
         if oidc_support:
             fts_hostname = urlparse(external_host).hostname
             if fts_hostname is not None:
-                token = request_token(audience=fts_hostname, scope='fts')
+                token = token_core.get_token_for_operation(
+                    token_core.StorageTokenContext(
+                        operation=token_core.StorageTokenOperation.FTS_AUTH,
+                        extras={'fts_hostname': fts_hostname},
+                        vo=vo,
+                    )
+                )
                 if token is not None:
                     self.logger(logging.INFO, 'Using a token to authenticate with FTS instance %s', fts_hostname)
                     self.token = token
@@ -1020,17 +1026,31 @@ class FTS3Transfertool(Transfertool):
         }
 
         if self.token:
+            unmanaged_tokens = config_get_bool('conveyor', 'fts_unmanaged_tokens', raise_exception=False, default=False)
             t_file['source_tokens'] = []
             for source in transfer.sources:
-                src_audience = determine_audience_for_rse(rse_id=source.rse.id)
-                src_scope = determine_scope_for_rse(rse_id=source.rse.id, parameterized_scopes=['storage.read'], verbatim_scopes=['offline_access'])
-                t_file['source_tokens'].append(request_token(src_audience, src_scope))
+                token = token_core.get_token_for_operation(
+                    token_core.StorageTokenContext(
+                        operation=token_core.StorageTokenOperation.TPC_SOURCE,
+                        rse_id=source.rse.id,
+                        did=(str(rws.scope), rws.name),
+                        account=rws.account,
+                        vo=rws.scope.vo,
+                        extras={'fts_unmanaged_tokens': unmanaged_tokens},
+                    )
+                )
+                t_file['source_tokens'].append(token)
 
-            dst_audience = determine_audience_for_rse(transfer.dst.rse.id)
-            # FIXME: At the time of writing, StoRM requires `storage.read` in
-            # order to perform a stat operation.
-            dst_scope = determine_scope_for_rse(transfer.dst.rse.id, parameterized_scopes=['storage.modify', 'storage.read'], verbatim_scopes=['offline_access'])
-            t_file['destination_tokens'] = [request_token(dst_audience, dst_scope)]
+            t_file['destination_tokens'] = [token_core.get_token_for_operation(
+                token_core.StorageTokenContext(
+                    operation=token_core.StorageTokenOperation.TPC_DESTINATION,
+                    rse_id=transfer.dst.rse.id,
+                    did=(str(rws.scope), rws.name),
+                    account=rws.account,
+                    vo=rws.scope.vo,
+                    extras={'fts_unmanaged_tokens': unmanaged_tokens},
+                )
+            )]
 
         if isinstance(self.scitags_exp_id, int):
             activity_id = self.scitags_activity_ids.get(rws.activity)

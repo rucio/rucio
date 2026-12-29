@@ -50,6 +50,8 @@ class TokenScope(TokenPolicyAlgorithm[Callable[[StorageTokenContext], str]]):
         if ctx.rse_id is None:
             raise InvalidRequest(f'rse_id is required for operation {ctx.operation}')
         parameterized_scopes, verbatim_scopes = spec
+        if ctx.extras.get('fts_unmanaged_tokens', False) and ctx.operation in (StorageTokenOperation.TPC_SOURCE, StorageTokenOperation.TPC_DESTINATION):
+            verbatim_scopes = [scope for scope in verbatim_scopes if scope != 'offline_access']
         return determine_scope_for_rse(
             rse_id=ctx.rse_id,
             parameterized_scopes=parameterized_scopes,
