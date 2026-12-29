@@ -32,10 +32,12 @@ from rucio.common.client import detect_client_location
 from rucio.common.config import config_get, config_get_bool, config_get_int
 from rucio.common.constants import DEFAULT_VO, RseAttr
 from rucio.common.exception import (
+    AccessDenied,
     DataIdentifierAlreadyExists,
     DataIdentifierNotFound,
     FileReplicaAlreadyExists,
     InputValidationError,
+    InsufficientAccountLimit,
     NoFilesUploaded,
     NotAllFilesUploaded,
     ResourceTemporaryUnavailable,
@@ -290,6 +292,9 @@ class UploadClient:
             Raised if none of the requested files could be uploaded.
         NotAllFilesUploaded
             Raised if some files were successfully uploaded, but others failed.
+        InsufficientAccountLimit
+            Raised before registration or transfer if the quota preflight detects an overrun.
+            The preflight does not reserve quota; concurrent uploads can still race.
         RSEWriteBlocked
             Raised if `ignore_availability=False` but the chosen RSE does not allow writing.
         InputValidationError
@@ -373,6 +378,8 @@ class UploadClient:
         if len(wrong_dids):
             raise InputValidationError('DIDs used to address both files and datasets: %s' % str(wrong_dids))
         logger(logging.DEBUG, 'Input validation done.')
+
+        self._check_upload_quota(files)
 
         # clear this set again to ensure that we only try to register datasets once
         registered_dataset_dids = set()
@@ -648,6 +655,105 @@ class UploadClient:
         }
         self.client.set_metadata_bulk(scope=file['did_scope'], name=file['did_name'], meta=bittorrent_meta)
         self.logger(logging.INFO, f"Added BitTorrent metadata to file DID {file['did_scope']}:{file['did_name']}")
+
+    def _check_upload_quota(self, files: "Iterable[FileToUploadWithCollectedInfoDict]") -> None:
+        """Reject known quota overruns before registration or transfer; this does not reserve quota."""
+        uploader_account = cast("str", self.client.account)
+        required: dict[str, dict[str, int]] = {}
+        dataset_rules: dict[tuple[str, str], list[tuple[str, str]]] = {}
+        expressions: dict[str, list[str]] = {}
+        attributes: dict[str, dict[str, Any]] = {}
+        rule_locks: dict[str, set[tuple[str, str, str]]] = {}
+        seen: set[tuple[str, str, str, str]] = set()
+        for file in files:
+            rse = file['rse']
+            if file.get('no_register') or (file.get('pfn') and self.rses[rse].get('deterministic', True)):
+                continue
+            file_key = (file['did_scope'], file['did_name'])
+            try:
+                replicas = list(self.client.list_replicas([{'scope': file_key[0], 'name': file_key[1]}], all_states=True))
+            except DataIdentifierNotFound:
+                replicas = []
+
+            placements: list[tuple[str, str]] = []
+            dataset_scope = file.get('dataset_scope')
+            dataset_name = file.get('dataset_name')
+            if dataset_scope and dataset_name:
+                dataset_key = (dataset_scope, dataset_name)
+                if dataset_key not in dataset_rules:
+                    try:
+                        self.client.get_did(dataset_scope, dataset_name)
+                    except DataIdentifierNotFound:
+                        # _register_file creates this dataset only once, using the first
+                        # file's destination for its rule, even in a mixed-RSE batch.
+                        dataset_rules[dataset_key] = [(uploader_account, rse)]
+                    else:
+                        dataset_rules[dataset_key] = []
+                        for rule in self.client.list_did_rules(dataset_scope, dataset_name):
+                            if rule.get('ignore_account_limit', False) or rule['state'] in ('SUSPENDED', 'WAITING_APPROVAL', 'INJECT'):
+                                continue
+                            expression = rule['rse_expression']
+                            if expression not in expressions:
+                                expressions[expression] = [entry['rse'] for entry in self.client.list_rses(expression)]
+                            # Resolve equivalent names/tags, but leave ambiguous placement
+                            # across multiple possible RSEs to the server's rule selector.
+                            if len(expressions[expression]) == 1:
+                                dataset_rules[dataset_key].append((rule['account'], expressions[expression][0]))
+                placements = dataset_rules[dataset_key]
+            elif not replicas:
+                # Standalone new files get a rule owned by the uploading account.
+                placements = [(uploader_account, rse)]
+
+            charged: set[tuple[str, str]] = set()
+            if replicas and placements:
+                # A replica record alone does not reserve quota. Only an existing lock
+                # for this account, file and destination avoids another quota charge.
+                for rule in self.client.list_associated_rules_for_file(*file_key):
+                    if not any(account == rule['account'] for account, _ in placements):
+                        continue
+                    rule_id = rule['id']
+                    if rule_id not in rule_locks:
+                        rule_locks[rule_id] = {(lock['scope'], lock['name'], lock['rse']) for lock in self.client.list_replica_locks(rule_id)}
+                    for scope, name, target in rule_locks[rule_id]:
+                        if (scope, name) == file_key:
+                            charged.add((rule['account'], target))
+
+            for account, target in placements:
+                if (account, target) in charged:
+                    continue
+                charge = (*file_key, target, account)
+                if charge in seen:
+                    continue
+                seen.add(charge)
+                if target not in attributes:
+                    attributes[target] = self.client.list_rse_attributes(target)
+                if 'mock' in attributes[target]:
+                    continue  # RSESelector exempts RSEs carrying the mock attribute.
+                account_required = required.setdefault(account, {})
+                account_required[target] = account_required.get(target, 0) + file['bytes']
+
+        for account, rse_bytes in required.items():
+            account_attributes = next(self.client.list_account_attributes(account), [])
+            if any(attribute['key'] == 'admin' for attribute in account_attributes):
+                continue
+            try:
+                usage = {entry['rse']: entry for entry in self.client.get_local_account_usage(account)}
+                global_usage = list(self.client.get_global_account_usage(account))
+            except AccessDenied:
+                if account == uploader_account:
+                    raise
+                self.logger(logging.WARNING, f'Cannot read quota for rule owner {account}; leaving quota validation to the server.')
+                continue
+            for rse, size in rse_bytes.items():
+                remaining = usage.get(rse, {}).get('bytes_remaining', 0)
+                # Match RSESelector's local-quota boundary: quota_left must exceed size.
+                if size >= remaining:
+                    raise InsufficientAccountLimit(f'Upload needs {size} bytes for account {account} on {rse}, but only {remaining} bytes of local quota remain. No files uploaded.')
+            for limit in global_usage:
+                rses = {entry['rse'] for entry in self.client.list_rses(limit['rse_expression'])}
+                size = sum(size for rse, size in rse_bytes.items() if rse in rses)
+                if size and size > limit['bytes_remaining']:
+                    raise InsufficientAccountLimit(f'Upload needs {size} bytes for account {account} within {limit["rse_expression"]}, but only {limit["bytes_remaining"]} bytes of global quota remain. No files uploaded.')
 
     def _register_file(
             self,

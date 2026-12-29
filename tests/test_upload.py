@@ -23,7 +23,7 @@ from random import choice
 from string import ascii_uppercase
 from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import pytest
 
@@ -32,7 +32,7 @@ from rucio.client.uploadclient import UploadClient
 from rucio.common.checksum import adler32, md5
 from rucio.common.config import config_add_section, config_set
 from rucio.common.constants import RseAttr
-from rucio.common.exception import InputValidationError, NoFilesUploaded, NotAllFilesUploaded, ResourceTemporaryUnavailable
+from rucio.common.exception import AccessDenied, DataIdentifierAlreadyExists, DataIdentifierNotFound, InputValidationError, InsufficientAccountLimit, NoFilesUploaded, NotAllFilesUploaded, ResourceTemporaryUnavailable
 from rucio.common.types import InternalScope
 from rucio.common.utils import execute, generate_uuid
 from rucio.core.rse import add_protocol, add_rse_attribute
@@ -183,6 +183,297 @@ def test_upload_file_already_exists_multi(rse, scope, upload_client, file_factor
         upload_client.upload(items=items, traces_copy_out=traces)
 
     assert len(traces) == 2 and traces[1]['stateReason'] == 'File already exists'
+
+
+@pytest.fixture
+def quota_upload(tmp_path, monkeypatch):
+    """An upload with ten bytes of remaining quota and a mocked storage transfer."""
+    local_file = tmp_path / 'file-b.bin'
+    local_file.write_bytes(b'b' * 20)
+    account = 'quota_test'
+    rse = 'GENEVA'
+    scope = 'user.quota_test'
+    rse_id = '0123456789abcdef0123456789abcdef'
+    client = MagicMock(spec=Client)
+    client.account = account
+    client.vo = 'def'
+    client.auth_token = 'test-token'
+    client.list_rses.return_value = [{'rse': rse}]
+    client.list_scopes_for_account.return_value = [scope]
+    client.list_rse_attributes.return_value = {}
+    client.list_account_attributes.side_effect = lambda *args: iter([[]])
+    client.list_replicas.side_effect = lambda *args, **kwargs: iter([])
+    client.list_associated_rules_for_file.side_effect = lambda *args: iter([])
+    client.list_replica_locks.side_effect = lambda *args: iter([])
+    client.get_global_account_usage.side_effect = lambda *args: iter([])
+    client.add_dataset.side_effect = DataIdentifierAlreadyExists()
+    client.get_metadata.side_effect = DataIdentifierNotFound()
+    client.get_local_account_usage.side_effect = lambda *args, **kwargs: iter([{
+        'rse': rse, 'rse_id': rse_id, 'bytes': 90, 'files': 1,
+        'bytes_limit': 100, 'bytes_remaining': 10,
+    }])
+    client.list_did_rules.side_effect = lambda *args, **kwargs: iter([{
+        'id': 'existing-rule', 'account': account, 'copies': 1,
+        'rse_expression': rse, 'state': 'OK', 'ignore_account_limit': False,
+    }])
+    monkeypatch.setattr('rucio.client.uploadclient.detect_client_location', lambda: {})
+    monkeypatch.setattr('rucio.client.uploadclient.rsemgr.get_rse_info', lambda *args, **kwargs: {
+        'id': rse_id, 'rse': rse, 'availability_write': True, 'deterministic': True,
+    })
+    monkeypatch.setattr('rucio.client.uploadclient.rsemgr.exists', lambda *args, **kwargs: False)
+    monkeypatch.setattr('rucio.client.uploadclient.rsemgr.get_protocols_ordered', lambda *args, **kwargs: [{'scheme': 'https'}])
+    uploader = UploadClient(_client=client)
+    transfer = MagicMock(return_value='https://storage.example.org/file-b.bin')
+    monkeypatch.setattr(uploader, '_upload_item', transfer)
+    monkeypatch.setattr(uploader, '_send_trace', MagicMock())
+
+    item = {'path': str(local_file), 'rse': rse, 'did_scope': scope,
+            'dataset_scope': scope, 'dataset_name': 'existing-dataset'}
+    return client, uploader, item, transfer
+
+
+@pytest.mark.parametrize('register_after_upload', [False, True], ids=['normal', 'register-after-upload'])
+@pytest.mark.parametrize('case', ['over-limit', 'exact-limit', 'under-limit', 'unlimited', 'batch', 'global-limit',
+                                  'global-exact-limit', 'admin', 'mock-rse', 'no-register', 'existing-replica', 'ignored-limit', 'other-owner',
+                                  'new-dataset', 'standalone', 'other-owner-over-limit'])
+def test_upload_quota_preflight(quota_upload, tmp_path, register_after_upload, case):
+    """CLIENT(USER): Check quota before either upload flow without blocking exempt uploads."""
+    client, uploader, item, transfer = quota_upload
+    item['register_after_upload'] = register_after_upload
+    items = [item]
+    rejected = case in ('over-limit', 'exact-limit', 'batch', 'global-limit', 'new-dataset', 'standalone', 'other-owner-over-limit')
+    if case == 'exact-limit':
+        Path(item['path']).write_bytes(b'b' * 10)
+    elif case in ('under-limit', 'unlimited', 'global-limit', 'global-exact-limit'):
+        remaining = float('inf') if case == 'unlimited' else 21
+        client.get_local_account_usage.side_effect = lambda *args: iter([{'rse': item['rse'], 'bytes_remaining': remaining}])
+        if case.startswith('global'):
+            global_remaining = 10 if case == 'global-limit' else 20
+            client.get_global_account_usage.side_effect = lambda *args: iter([{'rse_expression': item['rse'], 'bytes_remaining': global_remaining}])
+    elif case == 'batch':
+        Path(item['path']).write_bytes(b'b' * 6)
+        second = tmp_path / 'file-c.bin'
+        second.write_bytes(b'c' * 6)
+        items.append({**item, 'path': str(second)})
+    elif case == 'admin':
+        client.list_account_attributes.side_effect = lambda *args: iter([[{'key': 'admin', 'value': True}]])
+    elif case == 'mock-rse':
+        client.list_rse_attributes.return_value = {'mock': True}
+    elif case == 'no-register':
+        item['no_register'] = True
+    elif case == 'existing-replica':
+        client.list_replicas.side_effect = lambda *args, **kwargs: iter([{'rses': {item['rse']: []}}])
+        client.list_associated_rules_for_file.side_effect = lambda *args: iter([{'id': 'existing-rule', 'account': 'quota_test'}])
+        client.list_replica_locks.side_effect = lambda *args: iter([{'scope': item['did_scope'], 'name': 'file-b.bin', 'rse': item['rse']}])
+    elif case in ('ignored-limit', 'other-owner', 'other-owner-over-limit'):
+        client.list_did_rules.side_effect = lambda *args: iter([{
+            'account': 'dataset_owner', 'rse_expression': item['rse'], 'state': 'OK',
+            'ignore_account_limit': case == 'ignored-limit',
+        }])
+        if case == 'other-owner':
+            client.get_local_account_usage.side_effect = AccessDenied()
+    elif case == 'new-dataset':
+        client.get_did.side_effect = DataIdentifierNotFound()
+    elif case == 'standalone':
+        del item['dataset_scope']
+        del item['dataset_name']
+
+    if rejected:
+        with pytest.raises(InsufficientAccountLimit):
+            uploader.upload(items=items)
+        transfer.assert_not_called()
+        client.add_replicas.assert_not_called()
+        client.add_dataset.assert_not_called()
+    else:
+        assert uploader.upload(items=items) == 0
+        assert transfer.call_count == len(items)
+    if case in ('other-owner', 'other-owner-over-limit'):
+        client.get_local_account_usage.assert_called_once_with('dataset_owner')
+
+
+@pytest.mark.parametrize('same_owner', [False, True], ids=['different-owners', 'same-owner'])
+def test_upload_quota_counts_duplicate_files_per_owner(quota_upload, same_owner):
+    """CLIENT(USER): Count a repeated file once for each dataset rule owner."""
+    client, uploader, item, _ = quota_upload
+    owners = ['quota_test', 'quota_test' if same_owner else 'dataset_owner']
+    client.list_did_rules.side_effect = lambda scope, name: iter([{
+        'account': owners[int(name)], 'rse_expression': item['rse'], 'state': 'OK',
+    }])
+    files = [{**item, 'did_name': 'same-file', 'dataset_name': str(index), 'bytes': 6} for index in range(2)]
+    # Six bytes fit independently for each owner; double-counting would need twelve.
+    uploader._check_upload_quota(files)
+    assert {call.args[0] for call in client.get_local_account_usage.call_args_list} == set(owners)
+    assert client.get_local_account_usage.call_count == len(set(owners))
+
+
+@pytest.mark.parametrize('existing_lock', ['none', 'other-account', 'other-rse'])
+def test_retry_unaccounted_copy_must_still_check_quota(quota_upload, existing_lock):
+    client, uploader, item, _ = quota_upload
+    client.list_replicas.side_effect = lambda *args, **kwargs: iter([{
+        'scope': item['did_scope'], 'name': 'file-b.bin',
+        'rses': {item['rse']: []}, 'states': {item['rse']: 'COPYING'},
+    }])
+    if existing_lock != 'none':
+        client.list_associated_rules_for_file.side_effect = lambda *args: iter([{
+            'id': 'another-rule', 'account': 'another_account' if existing_lock == 'other-account' else 'quota_test',
+        }])
+        client.list_replica_locks.side_effect = lambda *args: iter([{
+            'scope': item['did_scope'], 'name': 'file-b.bin',
+            'rse': 'LONDON' if existing_lock == 'other-rse' else item['rse'],
+        }])
+    file = {**item, 'did_name': 'file-b.bin', 'bytes': 20}
+    # A prior failed transfer left a replica record, but no lock/quota charge.
+    # Usage is still 90/100; retrying 20 bytes must be rejected.
+    with pytest.raises(InsufficientAccountLimit):
+        uploader._check_upload_quota([file])
+
+
+@pytest.mark.parametrize('remaining', [39, 100], ids=['over-quota', 'under-quota'])
+def test_new_dataset_batch_checks_first_rule_quota(quota_upload, remaining):
+    client, uploader, item, _ = quota_upload
+    client.get_did.side_effect = DataIdentifierNotFound()
+    client.get_local_account_usage.side_effect = lambda *args: iter([
+        {'rse': 'GENEVA', 'bytes_remaining': remaining},
+        {'rse': 'LONDON', 'bytes_remaining': 0},
+    ])
+    files = [
+        {**item, 'rse': 'GENEVA', 'did_name': 'file-a.bin', 'bytes': 20},
+        {**item, 'rse': 'LONDON', 'did_name': 'file-b.bin', 'bytes': 20},
+    ]
+    # _register_file creates a dataset rule only on the first RSE (GENEVA).
+    # Both files are protected there; physical upload to LONDON adds no rule there.
+    # Both files count towards GENEVA, regardless of their physical upload destinations.
+    if remaining < 40:
+        with pytest.raises(InsufficientAccountLimit, match='GENEVA'):
+            uploader._check_upload_quota(files)
+    else:
+        uploader._check_upload_quota(files)
+    client.get_did.assert_called_once_with(item['dataset_scope'], item['dataset_name'])
+
+
+@pytest.mark.parametrize('expression', ['(GENEVA)', 'tier=primary'])
+def test_equivalent_single_rse_expression_must_still_check_quota(quota_upload, expression):
+    client, uploader, item, _ = quota_upload
+    client.list_did_rules.side_effect = lambda *args: iter([{
+        'account': 'quota_test', 'rse_expression': expression,
+        'state': 'OK', 'ignore_account_limit': False,
+    }])
+    with pytest.raises(InsufficientAccountLimit):
+        uploader._check_upload_quota([{**item, 'did_name': 'file-b.bin', 'bytes': 20}])
+
+
+@pytest.mark.skipif(os.environ.get('SUITE') == 'client', reason='Requires direct access to the backend database.')
+@pytest.mark.parametrize('register_after_upload', [False, True], ids=['normal', 'register-after-upload'])
+@pytest.mark.parametrize('second_size', [9, 20], ids=['under-quota', 'over-quota'])
+@pytest.mark.parametrize('scenario', ['fresh', 'unlocked-retry', 'equivalent-expression'])
+def test_upload_existing_dataset_quota_backend(tmp_path, random_account, scope_factory, rse_factory, vo, register_after_upload, second_size, scenario):
+    """CLIENT(USER): Check accepted and rejected uploads through the real API and POSIX storage."""
+    from rucio.core import account_counter, rse_counter
+    from rucio.core.account import has_account_attribute
+    from rucio.core.account_limit import set_local_account_limit
+    from rucio.core.identity import add_account_identity, del_identity
+    from rucio.core.rse import has_rse_attribute, set_rse_limits, update_rse
+    from rucio.core.rule import get_rule, re_evaluate_did
+    from rucio.db.sqla.constants import DatabaseOperationType, DIDReEvaluation, IdentityType, RuleState
+    from rucio.db.sqla.session import db_session
+
+    scope, internal_scopes = scope_factory([vo], account_name=random_account.external)
+    rse, rse_id = rse_factory.make_rse()
+    rse += '_USERDISK'
+    update_rse(rse_id, {'name': rse})
+    # The standard ATLAS policy allows non-admin uploads on type=TEST RSEs.
+    add_rse_attribute(rse_id, RseAttr.TYPE, 'TEST')
+    storage = tmp_path / 'storage'
+    storage.mkdir()
+    add_protocol(rse_id, {
+        'scheme': 'file', 'hostname': 'localhost', 'port': 0,
+        'prefix': str(storage) + '/', 'impl': 'rucio.rse.protocols.posix.Default',
+        'domains': {'wan': {'read': 1, 'write': 1, 'delete': 1}},
+    })
+    login = 'quota_' + random_account.external
+    add_account_identity(login, IdentityType.USERPASS, random_account, email='test@example.org', password='test-password')
+    client = None
+    try:
+        with db_session(DatabaseOperationType.WRITE) as session:
+            assert not has_account_attribute(random_account, key='admin', session=session)
+            assert not has_rse_attribute(rse_id, 'mock', session=session)
+            set_local_account_limit(random_account, rse_id, bytes_=100, session=session)
+            # Keep RSE capacity separate: this reproduction isolates the account limit.
+            set_rse_limits(rse_id, 'MaxSpaceAvailable', 1000, session=session)
+        client = Client(account=random_account.external, vo=vo, auth_type='userpass',
+                        creds={'username': login, 'password': 'test-password'})
+        uploader = UploadClient(_client=client)
+        uploader.tracing = False
+        dataset_name = 'quota-dataset-' + generate_uuid()
+        if scenario == 'equivalent-expression':
+            client.add_dataset(scope, dataset_name, rules=[{
+                'account': random_account.external, 'copies': 1,
+                'rse_expression': f'({rse})', 'grouping': 'DATASET',
+            }])
+        first = tmp_path / 'file-a.bin'
+        second = tmp_path / 'file-b.bin'
+        first.write_bytes(b'a' * 90)
+        second.write_bytes(b'b' * second_size)
+
+        def upload(path):
+            item = {'path': str(path), 'rse': rse, 'did_scope': scope,
+                    'dataset_scope': scope, 'dataset_name': dataset_name}
+            if register_after_upload:
+                item['register_after_upload'] = True
+            # Omit the option entirely to exercise the default, registration-first flow.
+            return uploader.upload([item])
+
+        assert upload(first) == 0
+        re_evaluate_did(internal_scopes[0], dataset_name, DIDReEvaluation.ATTACH)
+        with db_session(DatabaseOperationType.WRITE) as session:
+            account_counter.update_account_counter(random_account, rse_id, session=session)
+            rse_counter.update_rse_counter(rse_id, session=session)
+        usage = list(client.get_local_account_usage(random_account.external, rse=rse))[0]
+        assert usage['bytes'] == 90 and usage['bytes_remaining'] == 10
+        rule = list(client.list_did_rules(scope, dataset_name))[0]
+        assert rule['account'] == random_account.external
+        assert not rule['ignore_account_limit']
+        print(f'Upload mode: {"register-after-upload" if register_after_upload else "normal"}')
+        print(f'Before file B: used={usage["bytes"]}, limit={usage["bytes_limit"]}, remaining={usage["bytes_remaining"]}')
+
+        if scenario == 'unlocked-retry':
+            client.add_replicas(rse, files=[{
+                'scope': scope, 'name': second.name, 'bytes': second_size,
+                'adler32': adler32(second), 'state': 'C',
+            }])
+            assert list(client.list_associated_rules_for_file(scope, second.name)) == []
+
+        if second_size > usage['bytes_remaining']:
+            with pytest.raises(InsufficientAccountLimit):
+                upload(second)
+            stored_files = [path for path in storage.rglob('*') if path.is_file()]
+            assert len(stored_files) == 1 and stored_files[0].read_bytes() == first.read_bytes()
+            if scenario == 'unlocked-retry':
+                assert client.get_metadata(scope, second.name)['bytes'] == second_size
+            else:
+                with pytest.raises(DataIdentifierNotFound):
+                    client.get_metadata(scope, second.name)
+        else:
+            assert upload(second) == 0
+            re_evaluate_did(internal_scopes[0], dataset_name, DIDReEvaluation.ATTACH)
+            with db_session(DatabaseOperationType.WRITE) as session:
+                account_counter.update_account_counter(random_account, rse_id, session=session)
+            stored_files = [path for path in storage.rglob('*') if path.is_file()]
+            assert sorted(path.stat().st_size for path in stored_files) == [second_size, 90]
+            assert client.get_metadata(scope, second.name)['bytes'] == second_size
+            assert list(client.get_local_account_usage(random_account.external, rse=rse))[0]['bytes'] == 90 + second_size
+        if scenario == 'unlocked-retry' and register_after_upload and second_size < usage['bytes_remaining']:
+            # Existing registration-after-upload behaviour leaves an old COPYING
+            # record for background processing. Quota accounting must still succeed.
+            assert get_rule(rule['id'])['state'] in (RuleState.OK, RuleState.REPLICATING)
+        else:
+            assert get_rule(rule['id'])['state'] == RuleState.OK
+    finally:
+        del_identity(login, IdentityType.USERPASS)
+        if client is not None:
+            client.session.close()
+            for token_path in (client.token_file, client.token_exp_epoch_file):
+                Path(token_path).unlink(missing_ok=True)
 
 
 def test_upload_source_not_found(rse, scope, upload_client):
