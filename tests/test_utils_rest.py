@@ -66,5 +66,5 @@ def test_param_get_bool(params, kwargs, raise_log, raise_error, caplog):
             out = param_get_bool(params, "object", **kwargs)
             assert isinstance(out, bool)
 
-    if raise_log:
-        assert "Booleans should only accept true/false. Please change 0/1 to true/false." in caplog.text
+    warning = "Booleans should only accept true/false. Please change 0/1 to true/false."
+    assert (warning in caplog.messages) == raise_log

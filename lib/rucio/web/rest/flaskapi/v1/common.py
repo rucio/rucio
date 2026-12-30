@@ -431,6 +431,9 @@ def param_get_bool(parameters: dict[str, Any], name: str, default: Optional[bool
         Get a boolean parameter from the passed parameters. Converts to True/False.
     """
     def _str_to_bool(option: Union[str, bool]) -> bool:
+        if isinstance(option, bool):
+            return option
+
         # TODO remove warning and replace with error in v40 - #8156
         try:
             int(option)
@@ -441,9 +444,7 @@ def param_get_bool(parameters: dict[str, Any], name: str, default: Optional[bool
         if isinstance(option, int):
             option = f"{option}"
 
-        if isinstance(option, bool):
-            return option
-        elif option.lower() in ['true', '1']:
+        if option.lower() in ['true', '1']:
             return True
         elif option.lower() in ['false', '0']:
             return False
