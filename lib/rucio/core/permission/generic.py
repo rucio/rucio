@@ -116,8 +116,6 @@ def has_permission(issuer: "InternalAccount", action: str, kwargs: dict[str, Any
             'add_bad_pfns': perm_add_bad_pfns,
             'del_account_identity': perm_del_account_identity,
             'del_identity': perm_del_identity,
-            'remove_did_from_followed': perm_remove_did_from_followed,
-            'remove_dids_from_followed': perm_remove_dids_from_followed,
             'export': perm_export,
             'list_transfer_limits': perm_list_transfer_limits,
             'set_transfer_limit': perm_set_transfer_limit,
@@ -1058,37 +1056,6 @@ def perm_add_bad_pfns(issuer: "InternalAccount", kwargs: dict[str, Any], session
     :returns: True if account is allowed, otherwise False
     """
     return _is_root(issuer)
-
-
-def perm_remove_did_from_followed(issuer: "InternalAccount", kwargs: dict[str, Any], session: "Session") -> bool:
-    """
-    Checks if an account can remove DID from followed table.
-
-    :param issuer: Account identifier which issues the command.
-    :param kwargs: List of arguments for the action.
-    :param session: The DB session to use
-    :returns: True if account is allowed, otherwise False
-    """
-    return _is_root(issuer)\
-        or has_account_attribute(account=issuer, key='admin', session=session)\
-        or kwargs['account'] == issuer\
-        or kwargs['scope'].external == 'mock'
-
-
-def perm_remove_dids_from_followed(issuer: "InternalAccount", kwargs: dict[str, Any], session: "Session") -> bool:
-    """
-    Checks if an account can bulk remove DIDs from followed table.
-
-    :param issuer: Account identifier which issues the command.
-    :param kwargs: List of arguments for the action.
-    :param session: The DB session to use
-    :returns: True if account is allowed, otherwise False
-    """
-    if _is_root(issuer) or has_account_attribute(account=issuer, key='admin', session=session):
-        return True
-    if not kwargs['account'] == issuer:
-        return False
-    return True
 
 
 def perm_export(issuer: "InternalAccount", kwargs: dict[str, Any], session: "Session") -> bool:

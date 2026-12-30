@@ -1775,56 +1775,6 @@ ORGANIZATION INDEX COMPRESS 1
 tablespace ATLAS_RUCIO_ATTRIBUTE_DATA01;
 
 
--- 63 ) ================ DIDS_FOLLOWED table  ================
-
-CREATE TABLE dids_followed (
-    scope VARCHAR2(25 CHAR),
-    name VARCHAR2(255 CHAR),
-    account VARCHAR2(25 CHAR),
-    did_type CHAR(1),
-    updated_at DATE,
-    created_at DATE,
-    CONSTRAINT "DIDS_FOLLOWED_TYPE_CHK" CHECK (did_type IN ('A', 'C', 'D', 'F', 'Y', 'X', 'Z')),
-    CONSTRAINT "DIDS_FOLLOWED_PK" PRIMARY KEY (scope, name, account),
-    CONSTRAINT "DIDS_FOLLOWED_SCOPE_NN" CHECK (scope is not null),
-    CONSTRAINT "DIDS_FOLLOWED_NAME_NN" CHECK (name is not null),
-    CONSTRAINT "DIDS_FOLLOWED_ACCOUNT_NN" CHECK (account is not null),
-    CONSTRAINT "DIDS_FOLLOWED_DID_TYPE_NN" CHECK (did_type is not null),
-    CONSTRAINT "DIDS_FOLLOWED_CREATED_NN" CHECK (created_at is not null),
-    CONSTRAINT "DIDS_FOLLOWED_UPDATED_NN" CHECK (updated_at is not null),
-    CONSTRAINT "DIDS_FOLLOWED_ACCOUNT_FK" FOREIGN KEY(account) REFERENCES accounts (account),
-    CONSTRAINT "DIDS_FOLLOWED_SCOPE_NAME_FK" FOREIGN KEY(scope, name) REFERENCES dids (scope, name)
-)
-ORGANIZATION INDEX COMPRESS 1
-tablespace ATLAS_RUCIO_TRANSIENT_DATA01;
-
-
--- 64 ) ================ DIDS_FOLLOWED_EVENTS table  ================
-
-CREATE TABLE dids_followed_events (
-    scope VARCHAR2(25 CHAR),
-    name VARCHAR2(255 CHAR),
-    account VARCHAR2(25 CHAR),
-    did_type CHAR(1),
-    updated_at DATE,
-    created_at DATE,
-    event_type VARCHAR2(1024 CHAR),
-    payload CLOB,
-    CONSTRAINT "DIDS_FOLLOWED_EVENTS_TYPE_CHK" CHECK (did_type IN ('A', 'C', 'D', 'F', 'Y', 'X', 'Z')),
-    CONSTRAINT "DIDS_FOLLOWED_EVENTS_PK" PRIMARY KEY (scope, name, account),
-    CONSTRAINT "DIDS_FOLLOWED_EVENTS_SCOPE_NN" CHECK (scope is not null),
-    CONSTRAINT "DIDS_FOLLOWED_EVENTS_NAME_NN" CHECK (name is not null),
-    CONSTRAINT "DIDS_FOLLOWED_EVENTS_ACC_NN" CHECK (account is not null),
-    CONSTRAINT "DIDS_FOLLOWED_EVENTS_TYPE_NN" CHECK (did_type is not null),
-    CONSTRAINT "DIDS_FOLLOWED_EVENTS_CRE_NN" CHECK (created_at is not null),
-    CONSTRAINT "DIDS_FOLLOWED_EVENTS_UPD_NN" CHECK (updated_at is not null),
-    CONSTRAINT "DIDS_FOLLOWED_EVENTS_ACC_FK" FOREIGN KEY(account) REFERENCES accounts (account)
-)
-PCTFREE 3
-tablespace ATLAS_RUCIO_TRANSIENT_DATA01;
-
-CREATE INDEX "DIDS_FOLLOWED_EVENTS_ACC_IDX" ON dids_followed_events (account) COMPRESS 1 tablespace ATLAS_RUCIO_TRANSIENT_DATA01;
-
 -- 65 ) ================ RSE_QOS_MAP table  ================
 
 CREATE TABLE RSE_QOS_MAP (

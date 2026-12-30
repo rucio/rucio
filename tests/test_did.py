@@ -22,7 +22,6 @@ from rucio.common.types import InternalScope
 from rucio.common.utils import generate_uuid
 from rucio.core.did import (
     add_did,
-    add_did_to_followed,
     attach_dids,
     bulk_list_files,
     delete_dids,
@@ -31,10 +30,8 @@ from rucio.core.did import (
     get_did_access_cnt,
     get_did_atime,
     get_metadata,
-    get_users_following_did,
     list_dids,
     list_new_dids,
-    remove_did_from_followed,
     set_metadata,
     set_metadata_bulk,
     set_new_dids,
@@ -286,59 +283,6 @@ class TestDIDCore:
         with pytest.raises(DuplicateContent):
             attach_dids(scope=mock_scope, name=parent_name, rse_id=rse_id, dids=dids_attachment, account=root_account,
                         ignore_duplicate=False)
-
-    @pytest.mark.dirty
-    def test_add_did_to_followed(self, mock_scope, root_account):
-        """ DATA IDENTIFIERS (CORE): Mark a DID as followed """
-        dsn = did_name_generator('dataset')
-
-        add_did(scope=mock_scope, name=dsn, did_type=DIDType.DATASET, account=root_account)
-        add_did_to_followed(scope=mock_scope, name=dsn, account=root_account)
-        users = get_users_following_did(scope=mock_scope, name=dsn)
-        rows = 0
-        for user in users:
-            rows += 1
-
-        assert rows == 1
-
-    @pytest.mark.dirty
-    def test_get_users_following_did(self, mock_scope, root_account):
-        """ DATA IDENTIFIERS (CORE): Get the list of users following a DID """
-        dsn = did_name_generator('dataset')
-
-        add_did(scope=mock_scope, name=dsn, did_type=DIDType.DATASET, account=root_account)
-        add_did_to_followed(scope=mock_scope, name=dsn, account=root_account)
-
-        users = get_users_following_did(scope=mock_scope, name=dsn)
-        rows = 0
-        for user in users:
-            rows += 1
-
-        assert rows == 1
-
-    @pytest.mark.dirty
-    def test_remove_did_from_followed(self, mock_scope, root_account):
-        """ DATA IDENTIFIERS (CORE): Mark a DID as not followed """
-        dsn = did_name_generator('dataset')
-
-        add_did(scope=mock_scope, name=dsn, did_type=DIDType.DATASET, account=root_account)
-        add_did_to_followed(scope=mock_scope, name=dsn, account=root_account)
-
-        users = get_users_following_did(scope=mock_scope, name=dsn)
-        rows = 0
-        for user in users:
-            rows += 1
-
-        assert rows == 1
-
-        remove_did_from_followed(scope=mock_scope, name=dsn, account=root_account)
-
-        users = get_users_following_did(scope=mock_scope, name=dsn)
-        rows = 0
-        for user in users:
-            rows += 1
-
-        assert rows == 0
 
     def test_circular_attach(self, root_account, rse_factory, did_factory):
         """ Ensure that it's not possible to create a circular attachment of containers"""

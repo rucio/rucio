@@ -33,7 +33,7 @@ from rucio.daemons.reaper import reaper
 from rucio.db.sqla import constants
 from rucio.db.sqla.session import db_session
 from rucio.gateway.account import add_account, get_account_info, list_accounts
-from rucio.gateway.did import add_did, add_did_to_followed, attach_dids_to_dids, get_users_following_did, scope_list
+from rucio.gateway.did import add_did, attach_dids_to_dids, get_did, scope_list
 from rucio.gateway.exporter import export_data
 from rucio.gateway.identity import add_account_identity, list_accounts_for_identity
 from rucio.gateway.replica import add_replicas, list_replicas
@@ -197,12 +197,9 @@ class TestGatewayExternalRepresentation:
         assert parent_found
 
         # test get_did
-        add_did_to_followed(scope_name, ext_parent, account_name, vo=vo)
-        out = get_users_following_did(ext_parent, scope_name, vo=vo)
-        out = list(out)
-        assert 0 != len(out)
-        for user in out:
-            assert user['user'] == account_name
+        out = get_did(scope_name, ext_parent, vo=vo)
+        assert out['scope'] == scope_name
+        assert out['name'] == ext_parent
 
     def test_gateway_exporter(self, vo, rse_factory, vo2):
         """ EXPORTER (Gateway): Test external representation of exported data """

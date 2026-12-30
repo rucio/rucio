@@ -28,7 +28,7 @@ from rucio.db.sqla.constants import DatabaseOperationType, DIDType
 from rucio.db.sqla.session import db_session
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Iterator, Mapping, Sequence
+    from collections.abc import Iterable, Iterator, Sequence
 
 
 def list_dids(
@@ -799,105 +799,3 @@ def list_archive_content(
         dids = did.list_archive_content(scope=internal_scope, name=name, session=session)
         for d in dids:
             yield gateway_update_return_dict(d, session=session)
-
-
-def add_did_to_followed(
-    scope: str,
-    name: str,
-    account: str,
-    vo: str = DEFAULT_VO
-) -> None:
-    """
-    Mark a DID as followed by the given account
-
-    :param scope: The scope name.
-    :param name: The data identifier name.
-    :param account: The account owner.
-    """
-    internal_scope = InternalScope(scope, vo=vo)
-    internal_account = InternalAccount(account, vo=vo)
-    with db_session(DatabaseOperationType.WRITE) as session:
-        return did.add_did_to_followed(scope=internal_scope, name=name, account=internal_account, session=session)
-
-
-def add_dids_to_followed(
-    dids: 'Iterable[Mapping[str, Any]]',
-    account: str,
-    vo: str = DEFAULT_VO
-) -> None:
-    """
-    Bulk mark datasets as followed
-
-    :param dids: A list of DIDs.
-    :param account: The account owner.
-    """
-    internal_account = InternalAccount(account, vo=vo)
-    with db_session(DatabaseOperationType.WRITE) as session:
-        return did.add_dids_to_followed(dids=dids, account=internal_account, session=session)
-
-
-def get_users_following_did(
-    name: str,
-    scope: str,
-    vo: str = DEFAULT_VO
-) -> 'Iterator[dict[str, str]]':
-    """
-    Return list of users following a DID
-
-    :param scope: The scope name.
-    :param name: The data identifier name.
-    """
-    internal_scope = InternalScope(scope, vo=vo)
-    with db_session(DatabaseOperationType.READ) as session:
-        users = did.get_users_following_did(name=name, scope=internal_scope, session=session)
-        for user in users:
-            user['user'] = user['user'].external
-            yield user
-
-
-def remove_did_from_followed(
-    scope: str,
-    name: str,
-    account: str,
-    issuer: str,
-    vo: str = DEFAULT_VO
-) -> None:
-    """
-    Mark a DID as not followed
-
-    :param scope: The scope name.
-    :param name: The data identifier name.
-    :param account: The account owner.
-    :param issuer: The issuer account
-    """
-    kwargs = {'scope': scope, 'issuer': issuer}
-    with db_session(DatabaseOperationType.WRITE) as session:
-        auth_result = rucio.gateway.permission.has_permission(issuer=issuer, vo=vo, action='remove_did_from_followed', kwargs=kwargs, session=session)
-        if not auth_result.allowed:
-            raise AccessDenied('Account %s can not remove data identifiers from followed table. %s' % (issuer, auth_result.message))
-
-        internal_scope = InternalScope(scope, vo=vo)
-        internal_account = InternalAccount(account, vo=vo)
-        return did.remove_did_from_followed(scope=internal_scope, name=name, account=internal_account, session=session)
-
-
-def remove_dids_from_followed(
-    dids: 'Iterable[Mapping[str, Any]]',
-    account: str,
-    issuer: str,
-    vo: str = DEFAULT_VO
-) -> None:
-    """
-    Bulk mark datasets as not followed
-
-    :param dids: A list of DIDs.
-    :param account: The account owner.
-    """
-    kwargs = {'dids': dids, 'issuer': issuer}
-    with db_session(DatabaseOperationType.WRITE) as session:
-        auth_result = rucio.gateway.permission.has_permission(issuer=issuer, vo=vo, action='remove_dids_from_followed', kwargs=kwargs, session=session)
-        if not auth_result.allowed:
-            raise AccessDenied('Account %s can not bulk remove data identifiers from followed table. %s' % (issuer, auth_result.message))
-
-        internal_account = InternalAccount(account, vo=vo)
-        return did.remove_dids_from_followed(dids=dids, account=internal_account, session=session)

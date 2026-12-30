@@ -313,7 +313,6 @@ script-files = [
   "bin/rucio-conveyor-throttler",
   "bin/rucio-dark-reaper",
   "bin/rucio-dumper",
-  "bin/rucio-follower",
   "bin/rucio-hermes",
   "bin/rucio-judge-cleaner",
   "bin/rucio-judge-evaluator",
