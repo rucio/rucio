@@ -541,3 +541,160 @@ class TestJudgeRepairer:
         assert (lock_states[rse_old_id] == LockState.STUCK)
         assert (RuleState.STUCK == get_rule(rule_id)['state'])
         assert (get_rule(rule_id)['error'] == 'Found stuck locks on RSEs not matching target expression: %s (1)' % rse_old)
+
+
+@pytest.mark.parametrize('repair_path', ['missing-locks', 'stuck-locks', 'mixed-locks'])
+@pytest.mark.parametrize('quota', [150, 200], ids=['insufficient-quota', 'enough-quota'])
+def test_none_grouping_repair_rolls_back_partial_quota_failure(
+    monkeypatch, rse_factory, did_factory, random_account, root_account, quota, repair_path
+):
+    """A later placement failure must not commit the first file's partial plan."""
+    from rucio.core import rule as rule_core
+    from rucio.core.replica import add_replicas, update_replicas_states
+
+    _, source_id = rse_factory.make_mock_rse()
+    target_name, target_id = rse_factory.make_mock_rse()
+    replica_rses = [target_id]
+    with db_session(DatabaseOperationType.WRITE) as session:
+        set_local_account_limit(random_account, target_id, quota, session=session)
+
+    dataset = did_factory.make_dataset(account=random_account)
+    if repair_path == 'missing-locks':
+        # Attaching files after rule creation leaves missing locks to repair.
+        rule_id = add_rule(dids=[dataset], account=random_account, copies=1,
+                           rse_expression=target_name, grouping='NONE', weight=None,
+                           lifetime=None, locked=False, subscription_id=None)[0]
+
+    files = [dict(did_factory.random_file_did(), bytes=size, adler32='0cc737eb') for size in (50, 120)]
+    add_replicas(rse_id=source_id, files=files, account=root_account)
+    add_replicas(rse_id=target_id, files=[dict(file, state=ReplicaState.UNAVAILABLE) for file in files], account=root_account)
+    initial_files = files[1:] if repair_path == 'mixed-locks' else files
+    attach_dids(scope=dataset['scope'], name=dataset['name'], dids=initial_files, account=random_account)
+
+    if repair_path != 'missing-locks':
+        # Create real failed locks, then offer an alternative destination.
+        _, old_target_id = rse_factory.make_mock_rse()
+        replica_rses.append(old_target_id)
+        tag = tag_generator()
+        add_rse_attribute(old_target_id, tag, True)
+        with db_session(DatabaseOperationType.WRITE) as session:
+            set_local_account_limit(random_account, old_target_id, -1, session=session)
+        rule_id = add_rule(dids=[dataset], account=random_account, copies=1,
+                           rse_expression=tag, grouping='NONE', weight=None,
+                           lifetime=None, locked=False, subscription_id=None)[0]
+        for file in initial_files:
+            failed_transfer(scope=file['scope'], name=file['name'], rse_id=old_target_id)
+            cancel_request_did(scope=file['scope'], name=file['name'], dest_rse_id=old_target_id)
+        update_replicas_states([
+            dict(file, rse_id=old_target_id, state=ReplicaState.UNAVAILABLE) for file in initial_files
+        ])
+        add_rse_attribute(target_id, tag, True)
+        delete_rse_expression_from_cache(tag)
+        if repair_path == 'mixed-locks':
+            # Force the new missing file onto the alternative RSE first.
+            update_rse(old_target_id, {'availability_write': False})
+            attach_dids(scope=dataset['scope'], name=dataset['name'], dids=files[:1], account=random_account)
+    else:
+        rule_core.update_rule(rule_id, options={'state': 'stuck'})
+
+    resolve = rule_core.__resolve_did_to_locks_and_replicas
+
+    def resolve_small_file_first(*args, **kwargs):
+        result = resolve(*args, **kwargs)
+        for item in result[0]:
+            item['files'].sort(key=lambda file: file['bytes'])
+        return result
+
+    monkeypatch.setattr(rule_core, '__resolve_did_to_locks_and_replicas', resolve_small_file_first)
+
+    if repair_path == 'mixed-locks':
+        repair_stuck = rule_core.__find_stuck_locks_and_repair_them
+
+        def check_flushed_missing_lock(*args, **kwargs):
+            session = kwargs['session']
+            # The first stage has already written a lock and transfer request.
+            assert len(session.execute(select(models.ReplicaLock).where(models.ReplicaLock.rule_id == rule_id)).all()) == 2
+            assert len(session.execute(select(models.Request).where(models.Request.rule_id == rule_id)).all()) == 1
+            return repair_stuck(*args, **kwargs)
+
+        monkeypatch.setattr(rule_core, '__find_stuck_locks_and_repair_them', check_flushed_missing_lock)
+
+    def snapshot():
+        # Read committed state in a fresh session, not the planner's ORM objects.
+        with db_session(DatabaseOperationType.READ) as session:
+            rule = session.execute(select(models.ReplicationRule).where(models.ReplicationRule.id == rule_id)).scalar_one()
+            replicas = session.execute(select(models.RSEFileAssociation).where(
+                models.RSEFileAssociation.rse_id.in_(replica_rses),
+                models.RSEFileAssociation.name.in_([file['name'] for file in files]),
+            )).scalars().all()
+            locks = session.execute(select(models.ReplicaLock).where(models.ReplicaLock.rule_id == rule_id)).scalars().all()
+            requests = session.execute(select(models.Request).where(models.Request.rule_id == rule_id)).scalars().all()
+            account_updates = session.execute(select(models.UpdatedAccountCounter).where(
+                models.UpdatedAccountCounter.account == random_account,
+            )).scalars().all()
+            rse_updates = session.execute(select(models.UpdatedRSECounter).where(
+                models.UpdatedRSECounter.rse_id.in_(replica_rses),
+            )).scalars().all()
+            # Select columns directly: the history ORM model has a fake primary key.
+            history = session.execute(select(
+                models.ReplicationRuleHistoryRecent.state,
+                models.ReplicationRuleHistoryRecent.error,
+                models.ReplicationRuleHistoryRecent.locks_ok_cnt,
+                models.ReplicationRuleHistoryRecent.locks_replicating_cnt,
+                models.ReplicationRuleHistoryRecent.locks_stuck_cnt,
+            ).where(
+                models.ReplicationRuleHistoryRecent.id == rule_id,
+            ).order_by(models.ReplicationRuleHistoryRecent.updated_at)).all()
+            return {
+                'state': rule.state.name,
+                'error': rule.error,
+                'updated_at': rule.updated_at,
+                'counters': (rule.locks_ok_cnt, rule.locks_replicating_cnt, rule.locks_stuck_cnt),
+                'replicas': sorted((replica.name, replica.rse_id, replica.state.name, replica.lock_cnt, replica.tombstone) for replica in replicas),
+                'locks': sorted((lock.name, lock.rse_id, lock.state.name) for lock in locks),
+                'requests': sorted((request.name, request.dest_rse_id, request.state.name) for request in requests),
+                'account_updates': sorted((row.rse_id, row.files, row.bytes) for row in account_updates),
+                'rse_updates': sorted((row.rse_id, row.files, row.bytes) for row in rse_updates),
+                'history': [(row.state.name, row.error, row.locks_ok_cnt, row.locks_replicating_cnt, row.locks_stuck_cnt) for row in history],
+            }
+
+    before = snapshot()
+    expected_stuck = len(initial_files) if repair_path != 'missing-locks' else 0
+    assert before['counters'] == (0, 0, expected_stuck)
+    assert before['requests'] == []
+    rule_core.repair_rule(rule_id)
+    after = snapshot()
+    assert after['updated_at'] > before['updated_at']
+    assert len(after['history']) == len(before['history']) + 1
+
+    if quota == 200:
+        assert after['state'] == 'REPLICATING'
+        assert after['error'] is None
+        assert after['counters'] == (0, 2, 0)
+        assert len(after['locks']) == len(after['requests']) == 2
+        assert all(rse_id == target_id and state == 'REPLICATING' for _, rse_id, state in after['locks'])
+        assert all(rse_id == target_id for _, rse_id, _ in after['requests'])
+        assert all(state == 'COPYING' and lock_cnt == 1 for _, rse_id, state, lock_cnt, _ in after['replicas'] if rse_id == target_id)
+        return
+
+    assert after['state'] == 'STUCK'
+    assert 'quota' in after['error'].lower()
+    assert after['locks'] == before['locks']
+    assert after['requests'] == before['requests']
+    assert after['replicas'] == before['replicas']
+    assert after['counters'] == before['counters']
+    assert after['account_updates'] == before['account_updates']
+    assert after['rse_updates'] == before['rse_updates']
+    assert after['history'][-1] == ('STUCK', after['error'], *before['counters'])
+
+    # Once quota is available, retry the same rule without duplicate work.
+    with db_session(DatabaseOperationType.WRITE) as session:
+        set_local_account_limit(random_account, target_id, 200, session=session)
+    rule_core.repair_rule(rule_id)
+    retried = snapshot()
+    assert retried['state'] == 'REPLICATING'
+    assert retried['error'] is None
+    assert retried['counters'] == (0, 2, 0)
+    assert len(retried['locks']) == len(retried['requests']) == 2
+    assert all(rse_id == target_id for _, rse_id, _ in retried['locks'])
+    assert all(rse_id == target_id for _, rse_id, _ in retried['requests'])
