@@ -1451,60 +1451,38 @@ def repair_rule(
 
         session.flush()
 
-        # 1. Try to find missing locks and create them based on grouping
-        if did.did_type != DIDType.FILE and hard_repair:
-            try:
-                __find_missing_locks_and_create_them(datasetfiles=datasetfiles,
-                                                     locks=locks,
-                                                     replicas=replicas,
-                                                     source_replicas=source_replicas,
-                                                     rseselector=rseselector,
-                                                     rule=rule,
-                                                     source_rses=[rse['id'] for rse in source_rses],
-                                                     session=session)
-            except (InsufficientAccountLimit, InsufficientTargetRSEs) as error:
-                rule.state = RuleState.STUCK
-                error_msg = str(error)
-                if rule.error:
-                    error_msg = rule.error + '|' + error_msg
-                rule.error = (error_msg[:245] + '...') if len(error_msg) > 245 else error_msg
-                rule.save(session=session)
-                # Insert rule history
-                insert_rule_history(rule=rule, recent=True, longterm=False, session=session)
-                # Try to update the DatasetLocks
-                if rule.grouping != RuleGrouping.NONE:
-                    stmt = update(
-                        models.DatasetLock
-                    ).where(
-                        models.DatasetLock.rule_id == rule.id
-                    ).values({
-                        models.DatasetLock.state: LockState.STUCK
-                    })
-                    session.execute(stmt)
-                logger(logging.DEBUG, '%s while repairing rule %s', type(error).__name__, rule_id)
-                return
-
-            session.flush()
-
-        # 2. Try to find surplus locks and remove them
-        if hard_repair:
-            __find_surplus_locks_and_remove_them(datasetfiles=datasetfiles,
-                                                 locks=locks,
-                                                 rule=rule,
-                                                 session=session)
-
-            session.flush()
-
-        # 3. Try to find STUCK locks and repair them based on grouping
         try:
-            __find_stuck_locks_and_repair_them(datasetfiles=datasetfiles,
-                                               locks=locks,
-                                               replicas=replicas,
-                                               source_replicas=source_replicas,
-                                               rseselector=rseselector,
-                                               rule=rule,
-                                               source_rses=[rse['id'] for rse in source_rses],
-                                               session=session)
+            # Roll back the whole repair plan before recording a placement failure.
+            with session.begin_nested():
+                # 1. Try to find missing locks and create them based on grouping
+                if did.did_type != DIDType.FILE and hard_repair:
+                    __find_missing_locks_and_create_them(datasetfiles=datasetfiles,
+                                                         locks=locks,
+                                                         replicas=replicas,
+                                                         source_replicas=source_replicas,
+                                                         rseselector=rseselector,
+                                                         rule=rule,
+                                                         source_rses=[rse['id'] for rse in source_rses],
+                                                         session=session)
+                    session.flush()
+
+                # 2. Try to find surplus locks and remove them
+                if hard_repair:
+                    __find_surplus_locks_and_remove_them(datasetfiles=datasetfiles,
+                                                         locks=locks,
+                                                         rule=rule,
+                                                         session=session)
+                    session.flush()
+
+                # 3. Try to find STUCK locks and repair them based on grouping
+                __find_stuck_locks_and_repair_them(datasetfiles=datasetfiles,
+                                                   locks=locks,
+                                                   replicas=replicas,
+                                                   source_replicas=source_replicas,
+                                                   rseselector=rseselector,
+                                                   rule=rule,
+                                                   source_rses=[rse['id'] for rse in source_rses],
+                                                   session=session)
         except (InsufficientAccountLimit, InsufficientTargetRSEs) as error:
             rule.state = RuleState.STUCK
             error_msg = str(error)
