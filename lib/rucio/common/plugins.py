@@ -82,7 +82,7 @@ class PolicyPackageAlgorithms:
     def __init__(self) -> None:
         if not self._loaded_policy_modules:
             self._register_all_policy_package_algorithms()
-            self._loaded_policy_modules = True
+            PolicyPackageAlgorithms._loaded_policy_modules = True
 
     @classmethod
     def _get_default_algorithm(cls: type[PolicyPackageAlgorithmsT], algorithm_type: POLICY_ALGORITHM_TYPES_LITERAL, vo: str = "") -> Optional['Callable[..., Any]']:
