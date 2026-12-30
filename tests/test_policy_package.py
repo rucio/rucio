@@ -14,6 +14,7 @@
 
 import importlib
 import os
+from unittest.mock import patch
 
 import pytest
 
@@ -137,3 +138,19 @@ class TestPolicyPackage:
             os.environ['RUCIO_POLICY_PACKAGE'] = old_pp_env
         else:
             del os.environ['RUCIO_POLICY_PACKAGE']
+
+
+def test_policy_packages_are_registered_once_across_instances_and_subclasses():
+    class FirstAlgorithms(PolicyPackageAlgorithms):
+        pass
+
+    class SecondAlgorithms(PolicyPackageAlgorithms):
+        pass
+
+    with patch.object(PolicyPackageAlgorithms, '_loaded_policy_modules', False):
+        with patch.object(PolicyPackageAlgorithms, '_register_all_policy_package_algorithms') as register:
+            FirstAlgorithms()
+            FirstAlgorithms()
+            SecondAlgorithms()
+
+    assert register.call_count == 1
