@@ -44,7 +44,6 @@ from rucio.common.utils import APIEncoder, clone_function, parse_response, rende
 from rucio.db.sqla.constants import DIDType
 from rucio.gateway.did import (
     add_did,
-    add_did_to_followed,
     add_dids,
     attach_dids,
     attach_dids_to_dids,
@@ -56,14 +55,12 @@ from rucio.gateway.did import (
     get_did,
     get_metadata,
     get_metadata_bulk,
-    get_users_following_did,
     list_content,
     list_content_history,
     list_dids,
     list_files,
     list_new_dids,
     list_parent_dids,
-    remove_did_from_followed,
     resurrect,
     scope_list,
     set_dids_metadata_bulk,
@@ -2356,167 +2353,6 @@ class Resurrect(ErrorHandlingMethodView):
         return 'Created', 201
 
 
-class Follow(ErrorHandlingMethodView):
-
-    @check_accept_header_wrapper_flask(['application/json'])
-    def get(self, scope_name):
-        """
-        ---
-        summary: Get followers
-        description: "Get all followers for a specific DID."
-        tags:
-          - Data Identifiers
-        parameters:
-        - name: scope_name
-          in: path
-          description: "The scope and the name of the DID."
-          schema:
-            type: string
-          style: simple
-        responses:
-          200:
-            description: "OK"
-            content:
-              application/json:
-                schema:
-                  description: "A list of all followers of a DID."
-                  type: array
-                  items:
-                    description: "A follower of a DID."
-                    type: object
-                    properties:
-                      user:
-                        description: "The user which follows the DID."
-                        type: string
-          400:
-            description: "Value error"
-          401:
-            description: "Invalid Auth Token"
-          404:
-            description: "DID not found"
-          406:
-            description: "Not acceptable"
-        """
-        try:
-            scope, name = parse_scope_name(scope_name, request.environ['vo'])
-
-            def generate(vo):
-                for user in get_users_following_did(scope=scope, name=name, vo=vo):
-                    yield render_json(**user) + '\n'
-
-            return try_stream(generate(vo=request.environ['vo']), content_type='application/json')
-        except ValueError as error:
-            return generate_http_error_flask(400, error)
-        except DataIdentifierNotFound as error:
-            return generate_http_error_flask(404, error)
-
-    def post(self, scope_name):
-        """
-        ---
-        summary: Post follow
-        description: "Mark the input DID as being followed by the given account."
-        tags:
-          - Data Identifiers
-        parameters:
-        - name: scope_name
-          in: path
-          description: "The scope and the name of the DID."
-          schema:
-            type: string
-          style: simple
-        requestBody:
-          content:
-            application/json:
-              schema:
-                type: object
-                required:
-                - account
-                properties:
-                  account:
-                    description: "The account to follow the DID."
-                    type: string
-        responses:
-          201:
-            description: "OK"
-          400:
-            description: "Scope or name could not be interpreted"
-          401:
-            description: "Invalid Auth Token"
-          404:
-            description: "Not found"
-          500:
-            description: "Internal error"
-        """
-        try:
-            scope, name = parse_scope_name(scope_name, request.environ['vo'])
-        except ValueError as error:
-            return generate_http_error_flask(400, error)
-
-        parameters = json_parameters()
-        account = param_get(parameters, 'account')
-
-        try:
-            add_did_to_followed(scope=scope, name=name, account=account, vo=request.environ['vo'])
-        except DataIdentifierNotFound as error:
-            return generate_http_error_flask(404, error)
-        except AccessDenied as error:
-            return generate_http_error_flask(401, error)
-
-    def delete(self, scope_name):
-        """
-        ---
-        summary: Delete follow
-        description: "Mark the input DID as not followed"
-        tags:
-          - Data Identifiers
-        parameters:
-        - name: scope_name
-          in: path
-          description: "The scope and the name of the DID."
-          schema:
-            type: string
-          style: simple
-        requestBody:
-          content:
-            'application/json':
-              schema:
-                type: object
-                required:
-                - account
-                properties:
-                  account:
-                    description: "The account to unfollow the DID."
-                    type: string
-        responses:
-          200:
-            description: "OK"
-          401:
-            description: "Invalid Auth Token"
-          404:
-            description: "Not found"
-          500:
-            description: "Internal error"
-        """
-        try:
-            scope, name = parse_scope_name(scope_name, request.environ['vo'])
-        except ValueError as error:
-            return generate_http_error_flask(400, error)
-
-        parameters = json_parameters()
-        account = param_get(parameters, 'account')
-
-        try:
-            remove_did_from_followed(scope=scope,
-                                     name=name,
-                                     account=account,
-                                     issuer=request.environ['issuer'],
-                                     vo=request.environ['vo'])
-        except DataIdentifierNotFound as error:
-            return generate_http_error_flask(404, error)
-
-        return '', 200
-
-
 def blueprint() -> AuthenticatedBlueprint:
     """
     Creates and configures an authenticated Flask Blueprint for handling various routes
@@ -2637,12 +2473,6 @@ def blueprint() -> AuthenticatedBlueprint:
         '/<path:scope_name>/associated_rules',
         view_func=AssociatedRules.as_view('associated_rules'),
         methods=[HTTPMethod.GET.value],
-    )
-
-    bp.add_url_rule(
-        '/<path:scope_name>/follow',
-        view_func=Follow.as_view('follow'),
-        methods=[HTTPMethod.GET.value, HTTPMethod.POST.value, HTTPMethod.DELETE.value],
     )
 
     bp.add_url_rule(
