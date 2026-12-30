@@ -14,6 +14,9 @@
 
 import importlib
 import os
+import sys
+from types import ModuleType
+from unittest.mock import Mock
 
 import pytest
 
@@ -23,8 +26,10 @@ import rucio.core.permission
 from rucio.common.constants import DEFAULT_VO
 from rucio.common.plugins import PolicyPackageAlgorithms
 from rucio.common.types import InternalAccount
+from rucio.common.utils import ScopeExtractionAlgorithms
 from rucio.db.sqla.constants import DatabaseOperationType
 from rucio.db.sqla.session import db_session
+from rucio.rse.translation import RSEDeterministicTranslation
 
 
 class TestPolicyPackageGeneric:
@@ -68,6 +73,22 @@ class TestPolicyPackageGeneric:
 
 
 class TestPolicyPackage:
+
+    @pytest.mark.noparallel(reason='changes the shared policy registry')
+    @pytest.mark.parametrize("file_config_mock", [{"overrides": [("common", "multi_vo", "False")]}], indirect=True)
+    def test_register_policy_once_after_import_failure(self, monkeypatch, file_config_mock):
+        package = ModuleType('test_policy')
+        get_algorithms = Mock(side_effect=[ImportError, {}])
+        monkeypatch.setattr(package, 'get_algorithms', get_algorithms, raising=False)
+        monkeypatch.setitem(sys.modules, package.__name__, package)
+        monkeypatch.setattr(PolicyPackageAlgorithms, '_loaded_policy_modules', False)
+        monkeypatch.setenv('RUCIO_POLICY_PACKAGE', package.__name__)
+
+        RSEDeterministicTranslation()
+        RSEDeterministicTranslation()
+        assert get_algorithms.call_count == 2  # retry the failed import
+        ScopeExtractionAlgorithms()
+        assert get_algorithms.call_count == 2
 
     @pytest.mark.noparallel(reason='changes global permission modules dictionary')
     # test that permission modules can implement a subset of actions and
