@@ -15,6 +15,7 @@
 import importlib
 import logging
 import os
+import threading
 from configparser import NoOptionError, NoSectionError
 from typing import TYPE_CHECKING, Any, Optional, TypeVar
 
@@ -77,12 +78,20 @@ class PolicyPackageAlgorithms:
     """
     _ALGORITHMS: dict[POLICY_ALGORITHM_TYPES_LITERAL, dict[str, 'Callable[..., Any]']] = {}
     _loaded_policy_modules = False
+    _policy_lock = threading.RLock()
     _default_algorithms: dict[str, Optional['Callable[..., Any]']] = {}
 
     def __init__(self) -> None:
-        if not self._loaded_policy_modules:
-            self._register_all_policy_package_algorithms()
-            self._loaded_policy_modules = True
+        with PolicyPackageAlgorithms._policy_lock:
+            if PolicyPackageAlgorithms._loaded_policy_modules:
+                return
+            # Importing a policy can construct another algorithm in the same thread.
+            PolicyPackageAlgorithms._loaded_policy_modules = True
+            try:
+                self._register_all_policy_package_algorithms()
+            except Exception:
+                PolicyPackageAlgorithms._loaded_policy_modules = False
+                raise
 
     @classmethod
     def _get_default_algorithm(cls: type[PolicyPackageAlgorithmsT], algorithm_type: POLICY_ALGORITHM_TYPES_LITERAL, vo: str = "") -> Optional['Callable[..., Any]']:
@@ -232,5 +241,7 @@ class PolicyPackageAlgorithms:
                 for algorithm_type, algorithm_dict in all_algorithms.items():
                     cls._register(algorithm_type, algorithm_dict)
 
-        except (NoOptionError, NoSectionError, ImportError):
+        except (NoOptionError, NoSectionError):
             pass
+        except ImportError:
+            PolicyPackageAlgorithms._loaded_policy_modules = False
