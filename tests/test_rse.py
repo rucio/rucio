@@ -41,7 +41,6 @@ from rucio.core.rse import (
     restore_rse,
     rse_exists,
     rse_is_empty,
-    update_rse,
 )
 from rucio.core.rule import add_rule
 from rucio.daemons.abacus.account import account_update
@@ -1664,18 +1663,19 @@ class TestRSEClient:
         with pytest.raises(RSENotFound):
             rucio_client.delete_rse(rse=rse_name)
 
-    def test_rse_update_unsupported_option(self, vo):
+    def test_rse_update_unsupported_option(self, rucio_client):
         """ RSE(CLIENT): update with an unsupported option should throw an exception"""
         rse_name = rse_name_generator()
-        add_rse(rse_name, vo=vo)
-        rse_id = get_rse_id(rse_name, vo=vo)
+        rucio_client.add_rse(rse_name)
+        try:
+            rucio_client.update_rse(rse_name, parameters={'city': 'Berlin'})
+            assert rucio_client.list_rse_attributes(rse_name)['city'] == 'Berlin'
 
-        update_rse(rse_id, parameters={'city': 'Berlin'})
-        assert get_rse(rse_id)['city'] == 'Berlin'
-
-        with pytest.raises(InputValidationError):
-            update_rse(rse_id, parameters={'city': 'Not Berlin', 'non_existing_option': 3})
-        assert get_rse(rse_id)['city'] == 'Berlin'
+            with pytest.raises(InputValidationError):
+                rucio_client.update_rse(rse_name, parameters={'city': 'Not Berlin', 'non_existing_option': 3})
+            assert rucio_client.list_rse_attributes(rse_name)['city'] == 'Berlin'
+        finally:
+            rucio_client.delete_rse(rse_name)
 
 
 @pytest.mark.parametrize("use_cache", [
