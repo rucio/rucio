@@ -14,6 +14,8 @@
 
 from rucio.common.schema.schema_ref import SchemaRef
 
+ACCOUNT_ATTRIBUTE_LENGTH = 255
+
 ACCOUNT_LENGTH = 29
 
 ACCOUNT = {"description": "Account name",
@@ -342,7 +344,8 @@ MESSAGE_OPERATION = {"type": "object",
 
 ACCOUNT_ATTRIBUTE = {"description": "Account attribute",
                      "type": "string",
-                     "pattern": r'^[a-zA-Z0-9-_\\/\\.]{1,30}$'}
+                     "maxLength": SchemaRef("ACCOUNT_ATTRIBUTE_LENGTH"),
+                     "pattern": r'^[a-zA-Z0-9-_\\/\\.]+$'}
 
 SCOPE_NAME_REGEXP = '/(.*)/(.*)'
 

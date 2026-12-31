@@ -67,6 +67,50 @@ class TestPolicyPackageGeneric:
             rucio.common.schema.validate_schema('name', name, vo=DEFAULT_VO)
 
 
+@pytest.mark.noparallel(reason='changes global schema modules dictionary')
+@pytest.mark.parametrize('schema_name', ['generic', 'generic_multi_vo'])
+@pytest.mark.parametrize('length', [31, 255, 256])
+def test_account_attribute_schema_length(schema_name, length, monkeypatch):
+    module = importlib.import_module(f'rucio.common.schema.{schema_name}')
+    monkeypatch.setitem(rucio.common.schema.schema_modules, DEFAULT_VO, module)
+    if length > 255:
+        with pytest.raises(rucio.common.exception.InvalidObject):
+            rucio.common.schema.validate_schema('account_attribute', 'a' * length)
+    else:
+        rucio.common.schema.validate_schema('account_attribute', 'a' * length)
+
+
+@pytest.mark.noparallel(reason='changes global schema modules dictionary')
+@pytest.mark.parametrize('schema_name', ['generic', 'generic_multi_vo'])
+@pytest.mark.parametrize('length', [31, 32, 33])
+def test_account_attribute_schema_length_override(schema_name, length, monkeypatch):
+    from types import SimpleNamespace
+
+    module = importlib.import_module(f'rucio.common.schema.{schema_name}')
+    monkeypatch.setattr(rucio.common.schema, '_get_generic_schema_module', lambda: module)
+    policy = SimpleNamespace(ACCOUNT_ATTRIBUTE_LENGTH=32)
+    monkeypatch.setitem(rucio.common.schema.schema_modules, DEFAULT_VO, policy)
+    if length > 32:
+        with pytest.raises(rucio.common.exception.InvalidObject):
+            rucio.common.schema.validate_schema('account_attribute', 'a' * length)
+    else:
+        rucio.common.schema.validate_schema('account_attribute', 'a' * length)
+
+
+@pytest.mark.noparallel(reason='changes global schema modules dictionary')
+@pytest.mark.parametrize('schema_name', ['generic', 'generic_multi_vo'])
+@pytest.mark.parametrize('valid', [True, False])
+def test_account_attribute_schema_characters(schema_name, valid, monkeypatch):
+    module = importlib.import_module(f'rucio.common.schema.{schema_name}')
+    monkeypatch.setitem(rucio.common.schema.schema_modules, DEFAULT_VO, module)
+    value = 'A9_-./' * 40 if valid else 'attribute with spaces'
+    if valid:
+        rucio.common.schema.validate_schema('account_attribute', value)
+    else:
+        with pytest.raises(rucio.common.exception.InvalidObject):
+            rucio.common.schema.validate_schema('account_attribute', value)
+
+
 class TestPolicyPackage:
 
     @pytest.mark.noparallel(reason='changes global permission modules dictionary')

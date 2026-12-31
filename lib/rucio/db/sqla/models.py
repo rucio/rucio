@@ -331,8 +331,8 @@ class AccountAttrAssociation(BASE, ModelBase):
     """Represents an account"""
     __tablename__ = 'account_attr_map'
     account: Mapped[InternalAccount] = mapped_column(InternalAccountString(common_schema.get_schema_value('ACCOUNT_LENGTH')))
-    key: Mapped[str] = mapped_column(String(255))
-    value: Mapped[Optional[Union[bool, str]]] = mapped_column(BooleanString(255))
+    key: Mapped[str] = mapped_column(String(common_schema.get_schema_value('ACCOUNT_ATTRIBUTE_LENGTH')))
+    value: Mapped[Optional[Union[bool, str]]] = mapped_column(BooleanString(common_schema.get_schema_value('ACCOUNT_ATTRIBUTE_LENGTH')))
     _table_args = (PrimaryKeyConstraint('account', 'key', name='ACCOUNT_ATTR_MAP_PK'),
                    ForeignKeyConstraint(['account'], ['accounts.account'], name='ACCOUNT_ATTR_MAP_ACCOUNT_FK'),
                    Index('ACCOUNT_ATTR_MAP_KEY_VALUE_IDX', 'key', 'value'))

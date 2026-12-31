@@ -16,6 +16,7 @@ from json import loads
 
 import pytest
 
+from rucio.common import schema
 from rucio.common.config import config_get
 from rucio.common.exception import AccountNotFound, Duplicate, InvalidAccountType, InvalidObject
 from rucio.common.types import InternalAccount
@@ -25,6 +26,7 @@ from rucio.core.identity import add_account_identity, add_identity
 from rucio.db.sqla.constants import AccountStatus, DatabaseOperationType, IdentityType
 from rucio.db.sqla.session import db_session
 from rucio.gateway.account import account_exists, add_account, del_account, get_account_info, update_account
+from rucio.gateway.account import add_account_attribute as gateway_add_account_attribute
 from rucio.tests.common import account_name_generator, auth, headers, loginhdr, skip_non_belleii, vohdr
 
 
@@ -79,6 +81,26 @@ class TestAccountCoreGateway:
         with pytest.raises(Duplicate):
             with db_session(DatabaseOperationType.WRITE) as session:
                 add_account_attribute(root_account, key, value, session=session)
+
+    @pytest.mark.noparallel(reason='changes global schema modules dictionary')
+    @pytest.mark.parametrize('field', ['key', 'value'])
+    @pytest.mark.parametrize('length', [1, 30, 31, 255, 256])
+    def test_account_attribute_length(self, field, length, random_account, vo, monkeypatch):
+        """Account attribute keys and values use the database's 255-character limit."""
+        from rucio.common.schema import generic
+
+        monkeypatch.setitem(schema.schema_modules, vo, generic)
+        key = 'a' * length if field == 'key' else 'attribute'
+        value = 'a' * length if field == 'value' else 'value'
+        if length > 255:
+            with pytest.raises(InvalidObject):
+                gateway_add_account_attribute(key, value, random_account.external, 'root', vo=vo)
+            with db_session(DatabaseOperationType.READ) as session:
+                assert list_account_attributes(random_account, session=session) == []
+        else:
+            gateway_add_account_attribute(key, value, random_account.external, 'root', vo=vo)
+            with db_session(DatabaseOperationType.READ) as session:
+                assert {'key': key, 'value': value} in list_account_attributes(random_account, session=session)
 
 
 def test_create_user_success(rest_client, auth_token):
