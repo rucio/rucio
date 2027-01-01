@@ -15,16 +15,24 @@
 import datetime
 import time
 from base64 import b64decode
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
+from types import SimpleNamespace
 
 import pytest
-from paramiko import Message
+from paramiko import Message, RSAKey
+from sqlalchemy import func, select
+from sqlalchemy.orm import Session
+from sqlalchemy.sql.dml import Delete
 
 from rucio.common.exception import CannotAuthenticate, Duplicate
 from rucio.common.utils import ssh_sign
+from rucio.core import authentication
 from rucio.core.authentication import strip_x509_proxy_attributes
 from rucio.core.identity import add_account_identity, del_account_identity
 from rucio.db.sqla import models
 from rucio.db.sqla.constants import IdentityType
+from rucio.db.sqla.session import get_engine
 from rucio.gateway.authentication import get_auth_token_ssh, get_auth_token_user_pass, get_ssh_challenge_token
 from rucio.tests.common import hdrdict, headers, loginhdr, vohdr
 
@@ -199,7 +207,7 @@ def test_ssh_success(vo, rest_client, root_account):
     headers_dict = {'X-Rucio-Account': 'root'}
     response = rest_client.get('/auth/ssh_challenge_token', headers=headers(hdrdict(headers_dict), vohdr(vo)))
     assert response.status_code == 200
-    assert 'challenge-' in response.headers.get('X-Rucio-SSH-Challenge-Token')
+    assert response.headers.get('X-Rucio-SSH-Challenge-Token')
 
     signature = ssh_sign(PRIVATE_KEY, response.headers.get('X-Rucio-SSH-Challenge-Token'))
 
@@ -207,6 +215,9 @@ def test_ssh_success(vo, rest_client, root_account):
     response = rest_client.get('/auth/ssh', headers=headers(hdrdict(headers_dict), vohdr(vo)))
     assert response.status_code == 200
     assert len(response.headers.get('X-Rucio-Auth-Token')) > 32
+
+    response = rest_client.get('/auth/ssh', headers=headers(hdrdict(headers_dict), vohdr(vo)))
+    assert response.status_code == 401
 
     del_account_identity(PUBLIC_KEY, IdentityType.SSH, root_account)
 
@@ -246,3 +257,192 @@ def test_non_jwt_validation():
     from rucio.gateway.authentication import validate_auth_token
     with pytest.raises(CannotAuthenticate):
         validate_auth_token('a.b.c')
+
+
+@pytest.fixture
+def ssh_login_account(random_account, db_session):
+    add_account_identity(PUBLIC_KEY, IdentityType.SSH, random_account,
+                         email='ssh-test@example.org', session=db_session)
+    try:
+        yield random_account
+    finally:
+        db_session.rollback()
+
+
+def test_ssh_challenge_is_single_use(ssh_login_account, db_session):
+    challenge = authentication.get_ssh_challenge_token(ssh_login_account, 'test', session=db_session)
+    signature = ssh_sign(PRIVATE_KEY, challenge['token'])
+
+    result = authentication.get_auth_token_ssh(ssh_login_account, signature, 'test', session=db_session)
+    assert result is not None
+    assert authentication.validate_auth_token(result['token'], session=db_session)['account'] == ssh_login_account
+    assert authentication.get_auth_token_ssh(ssh_login_account, signature, 'test', session=db_session) is None
+
+
+def test_ssh_challenge_storage(ssh_login_account, db_session):
+    before = datetime.datetime.utcnow()
+    challenge = authentication.get_ssh_challenge_token(ssh_login_account, 'test', ip='127.0.0.1', session=db_session)
+    after = datetime.datetime.utcnow()
+    stored = db_session.get(models.SSHChallengeToken, challenge['token'])
+
+    assert stored.account == ssh_login_account
+    assert stored.ip == '127.0.0.1'
+    assert before + datetime.timedelta(seconds=10) <= stored.expired_at <= after + datetime.timedelta(seconds=10)
+    assert stored.expired_at == challenge['expires_at']
+    assert len(stored.challenge) == 43
+    assert not stored.challenge.startswith('challenge-')
+    assert db_session.get(models.Token, challenge['token']) is None
+    with pytest.raises(CannotAuthenticate):
+        authentication.validate_auth_token(challenge['token'], session=db_session)
+
+
+def test_ssh_wrong_signature_preserves_challenge(ssh_login_account, db_session):
+    challenge = authentication.get_ssh_challenge_token(ssh_login_account, 'test', session=db_session)
+    wrong_signature = ssh_sign(PRIVATE_KEY, 'another-challenge')
+    assert authentication.get_auth_token_ssh(ssh_login_account, wrong_signature, 'test', session=db_session) is None
+    signature = ssh_sign(PRIVATE_KEY, challenge['token'])
+    assert authentication.get_auth_token_ssh(ssh_login_account, signature, 'test', session=db_session) is not None
+
+
+def test_ssh_only_matching_challenge_is_consumed(ssh_login_account, db_session):
+    first = authentication.get_ssh_challenge_token(ssh_login_account, 'test', session=db_session)
+    second = authentication.get_ssh_challenge_token(ssh_login_account, 'test', session=db_session)
+    assert first['token'] != second['token']
+    for challenge in (second, first):
+        signature = ssh_sign(PRIVATE_KEY, challenge['token'])
+        assert authentication.get_auth_token_ssh(ssh_login_account, signature, 'test', session=db_session) is not None
+
+
+def test_ssh_challenge_is_account_bound(ssh_login_account, random_account_factory, db_session):
+    other = random_account_factory()
+    add_account_identity(PUBLIC_KEY, IdentityType.SSH, other, email='ssh-test@example.org', session=db_session)
+    challenge = authentication.get_ssh_challenge_token(ssh_login_account, 'test', session=db_session)
+    signature = ssh_sign(PRIVATE_KEY, challenge['token'])
+    assert authentication.get_auth_token_ssh(other, signature, 'test', session=db_session) is None
+    assert authentication.get_auth_token_ssh(ssh_login_account, signature, 'test', session=db_session) is not None
+
+
+@pytest.mark.parametrize('expires_during_verification', [False, True])
+def test_ssh_expired_challenge_is_rejected(ssh_login_account, db_session, monkeypatch, expires_during_verification):
+    challenge = authentication.get_ssh_challenge_token(ssh_login_account, 'test', session=db_session)
+    stored = db_session.get(models.SSHChallengeToken, challenge['token'])
+    signature = ssh_sign(PRIVATE_KEY, challenge['token'])
+    if expires_during_verification:
+        original_verify = RSAKey.verify_ssh_sig
+
+        def verify_and_expire(key, data, message):
+            verified = original_verify(key, data, message)
+            stored.expired_at = datetime.datetime.utcnow() - datetime.timedelta(seconds=1)
+            db_session.flush()
+            return verified
+
+        monkeypatch.setattr(RSAKey, 'verify_ssh_sig', verify_and_expire)
+    else:
+        stored.expired_at = datetime.datetime.utcnow() - datetime.timedelta(seconds=1)
+        db_session.flush()
+    assert authentication.get_auth_token_ssh(ssh_login_account, signature, 'test', session=db_session) is None
+
+
+def test_ssh_challenge_cleanup_preserves_active_challenges(ssh_login_account, db_session):
+    expired = authentication.get_ssh_challenge_token(ssh_login_account, 'test', session=db_session)
+    stored = db_session.get(models.SSHChallengeToken, expired['token'])
+    stored.expired_at = datetime.datetime.utcnow() - datetime.timedelta(seconds=1)
+    db_session.flush()
+    active = authentication.get_ssh_challenge_token(ssh_login_account, 'test', session=db_session)
+    authentication.get_ssh_challenge_token(ssh_login_account, 'test', session=db_session)
+    remaining = set(db_session.execute(select(models.SSHChallengeToken.challenge).where(
+        models.SSHChallengeToken.account == ssh_login_account)).scalars())
+    assert expired['token'] not in remaining
+    assert active['token'] in remaining
+    assert len(remaining) == 2
+
+
+def test_ssh_failed_token_issuance_restores_challenge(ssh_login_account, db_session, monkeypatch):
+    challenge = authentication.get_ssh_challenge_token(ssh_login_account, 'test', session=db_session)
+    signature = ssh_sign(PRIVATE_KEY, challenge['token'])
+
+    def fail_to_save(*args, **kwargs):
+        raise RuntimeError('Simulated token issuance failure')
+
+    with monkeypatch.context() as patch:
+        patch.setattr(models.Token, 'save', fail_to_save)
+        with pytest.raises(RuntimeError, match='Simulated token issuance failure'):
+            with db_session.begin_nested():
+                authentication.get_auth_token_ssh(ssh_login_account, signature, 'test', session=db_session)
+    assert authentication.get_auth_token_ssh(ssh_login_account, signature, 'test', session=db_session) is not None
+
+
+def test_ssh_legacy_challenge_is_not_a_bearer_token(ssh_login_account, db_session):
+    challenge = authentication.get_ssh_challenge_token(ssh_login_account, 'test', session=db_session)
+    legacy = 'challenge-' + challenge['token']
+    models.Token(account=ssh_login_account, token=legacy).save(session=db_session)
+    with pytest.raises(CannotAuthenticate, match='Challenge tokens'):
+        authentication.validate_auth_token(legacy, session=db_session)
+    signature = ssh_sign(PRIVATE_KEY, legacy)
+    assert authentication.get_auth_token_ssh(ssh_login_account, signature, 'test', session=db_session) is None
+
+
+def test_concurrent_ssh_logins_consume_challenge_once(ssh_login_account, db_session, monkeypatch):
+    engine = get_engine()
+    if engine.dialect.name == 'sqlite':
+        pytest.skip('Requires concurrent database writers')
+    challenge = authentication.get_ssh_challenge_token(ssh_login_account, 'test', session=db_session)
+    # Give this database concurrency test time to synchronise both workers.
+    stored = db_session.get(models.SSHChallengeToken, challenge['token'])
+    stored.expired_at = datetime.datetime.utcnow() + datetime.timedelta(minutes=5)
+    db_session.commit()
+    signature = ssh_sign(PRIVATE_KEY, challenge['token'])
+    barrier = Barrier(2)
+    original_verify = RSAKey.verify_ssh_sig
+
+    def synchronised_verify(key, data, message):
+        verified = original_verify(key, data, message)
+        if verified:
+            barrier.wait(timeout=10)
+        return verified
+
+    def login():
+        with Session(engine) as session, session.begin():
+            return authentication.get_auth_token_ssh(ssh_login_account, signature, 'test', session=session)
+
+    monkeypatch.setattr(RSAKey, 'verify_ssh_sig', synchronised_verify)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(lambda _: login(), range(2)))
+    assert sum(result is not None for result in results) == 1
+    assert db_session.execute(select(func.count()).select_from(models.Token).where(
+        models.Token.account == ssh_login_account)).scalar_one() == 1
+    assert db_session.get(models.SSHChallengeToken, challenge['token']) is None
+
+
+@pytest.mark.parametrize('elapsed_seconds', [5, 10, 20])
+def test_ssh_challenge_expiry_after_database_wait(ssh_login_account, db_session, monkeypatch, elapsed_seconds):
+    challenge = authentication.get_ssh_challenge_token(ssh_login_account, 'test', session=db_session)
+    now = datetime.datetime.utcnow()
+    stored = db_session.get(models.SSHChallengeToken, challenge['token'])
+    stored.expired_at = now + datetime.timedelta(seconds=10)
+    db_session.flush()
+    signature = ssh_sign(PRIVATE_KEY, challenge['token'])
+
+    class Clock(datetime.datetime):
+        current = now
+
+        @classmethod
+        def utcnow(cls):
+            return cls.current
+
+    original_execute = db_session.execute
+
+    def execute_with_wait(statement, *args, **kwargs):
+        result = original_execute(statement, *args, **kwargs)
+        if isinstance(statement, Delete) and statement.table.name == 'ssh_challenge_tokens':
+            # The DELETE's time cutoff was bound before waiting on the database.
+            Clock.current = now + datetime.timedelta(seconds=elapsed_seconds)
+        return result
+
+    monkeypatch.setattr(authentication, 'datetime', SimpleNamespace(datetime=Clock, timedelta=datetime.timedelta))
+    monkeypatch.setattr(db_session, 'execute', execute_with_wait)
+    result = authentication.get_auth_token_ssh(ssh_login_account, signature, 'test', session=db_session)
+    assert (result is not None) == (elapsed_seconds < 10)
+    expected_tokens = 1 if elapsed_seconds < 10 else 0
+    assert db_session.execute(select(func.count()).select_from(models.Token).where(
+        models.Token.account == ssh_login_account)).scalar_one() == expected_tokens
