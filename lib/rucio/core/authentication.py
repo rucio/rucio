@@ -14,9 +14,8 @@
 
 import datetime
 import hashlib
-import random
 import re
-import sys
+import secrets
 import traceback
 from base64 import b64decode
 from typing import TYPE_CHECKING, Optional, Union, cast
@@ -280,13 +279,12 @@ def get_auth_token_ssh(
     if not account_exists(account, session=session):
         return None
 
-    # get all active challenge tokens for the requested account
+    # Read challenges separately from bearer credentials.
     query = select(
-        models.Token
+        models.SSHChallengeToken
     ).where(
-        models.Token.expired_at >= datetime.datetime.utcnow(),
-        models.Token.account == account,
-        models.Token.token.like('challenge-%')
+        models.SSHChallengeToken.expired_at > datetime.datetime.utcnow(),
+        models.SSHChallengeToken.account == account
     )
     active_challenge_tokens = session.execute(query).scalars().all()
 
@@ -304,24 +302,42 @@ def get_auth_token_ssh(
         return None
 
     # try all available SSH identities for the account with the provided signature
-    match = False
+    matched_challenge = None
     for identity in identities:
         data = identity['identity'].split()[1]
         data += '=' * ((4 - len(data) % 4) % 4)  # adding required padding
         pub_k = paramiko.RSAKey(data=b64decode(data))
         for challenge_token in active_challenge_tokens:
-            if pub_k.verify_ssh_sig(str(challenge_token['token']).encode(),
+            if pub_k.verify_ssh_sig(challenge_token.challenge.encode(),
                                     paramiko.Message(decoded_signature)):
-                match = True
+                matched_challenge = challenge_token
                 break
-        if match:
+        if matched_challenge is not None:
             break
 
-    if not match:
+    if matched_challenge is None:
+        return None
+
+    # A concurrent login may already have consumed this challenge. Only the
+    # transaction which deletes it may issue a token; rollback restores both.
+    consume_query = delete(
+        models.SSHChallengeToken
+    ).where(
+        models.SSHChallengeToken.challenge == matched_challenge.challenge,
+        models.SSHChallengeToken.account == account,
+        models.SSHChallengeToken.expired_at > datetime.datetime.utcnow()
+    ).execution_options(
+        synchronize_session=False
+    )
+    if session.execute(consume_query).rowcount != 1:
         return None
 
     # remove expired tokens
     __delete_expired_tokens_account(account=account, session=session)
+
+    # Database operations may have waited beyond the challenge's expiry.
+    if matched_challenge.expired_at <= datetime.datetime.utcnow():
+        return None
 
     # create new rucio-auth-token for account
     tuid = generate_uuid()  # NOQA
@@ -356,22 +372,24 @@ def get_ssh_challenge_token(
     if not account_exists(account, session=session):
         return None
 
-    # Cryptographically secure random number.
-    # This requires a /dev/urandom like device from the OS
-    rng = random.SystemRandom()
-    crypto_rand = rng.randint(0, sys.maxsize)
+    now = datetime.datetime.utcnow()
+    # Remove abandoned challenges for this account when issuing a new one.
+    delete_query = delete(
+        models.SSHChallengeToken
+    ).where(
+        models.SSHChallengeToken.account == account,
+        models.SSHChallengeToken.expired_at <= now
+    )
+    session.execute(delete_query)
 
-    # give the client 10 seconds max to sign the challenge token
-    expiration = datetime.datetime.utcnow() + datetime.timedelta(seconds=10)
-    expiration_unix = expiration.strftime("%s")
-
-    challenge_token = f'challenge-{crypto_rand}-{account}-{expiration_unix}'
-
-    new_challenge_token = models.Token(account=account, token=challenge_token, ip=ip,
-                                       expired_at=expiration)
+    new_challenge_token = models.SSHChallengeToken(
+        account=account,
+        challenge=secrets.token_urlsafe(32),
+        expired_at=now + datetime.timedelta(seconds=10),
+        ip=ip,
+    )
     new_challenge_token.save(session=session)
-
-    return token_dictionary(new_challenge_token)
+    return {'token': new_challenge_token.challenge, 'expires_at': new_challenge_token.expired_at}
 
 
 @transactional_session
@@ -474,8 +492,8 @@ def validate_auth_token(token: str, *, session: "Session") -> "TokenValidationDi
     # Be gentle with bash variables, there can be whitespace
     token = token.strip()
 
-    # SSH challenge tokens share this table but are nonces to be signed, not
-    # credentials, so they must never authenticate a request on their own.
+    # Older releases store SSH challenges in the tokens table. Keep rejecting
+    # these nonces while those releases are supported.
     if token.startswith('challenge-'):
         raise CannotAuthenticate("Challenge tokens cannot be used for authentication.")
 

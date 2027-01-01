@@ -1655,6 +1655,23 @@ class Token(BASE, ModelBase):
                    Index('TOKENS_ACCOUNT_EXPIRED_AT_IDX', 'account', 'expired_at'))
 
 
+class SSHChallengeToken(BASE, ModelBase):
+    """Temporary, single-use challenges for SSH authentication."""
+    __tablename__ = 'ssh_challenge_tokens'
+    challenge: Mapped[str] = mapped_column(String(64))
+    account: Mapped[InternalAccount] = mapped_column(InternalAccountString(common_schema.get_schema_value('ACCOUNT_LENGTH')))
+    expired_at: Mapped[datetime] = mapped_column(DateTime)
+    ip: Mapped[Optional[str]] = mapped_column(String(39))
+    # Use short names to stay within Oracle's identifier length limit.
+    __table_args__ = (PrimaryKeyConstraint('challenge', name='SSH_CHALLENGE_PK'),
+                      ForeignKeyConstraint(['account'], ['accounts.account'], name='SSH_CHALLENGE_ACCOUNT_FK'),
+                      CheckConstraint('EXPIRED_AT IS NOT NULL', name='SSH_CHALLENGE_EXPIRED_AT_NN'),
+                      CheckConstraint('CREATED_AT IS NOT NULL', name='SSH_CHALLENGE_CREATED_NN'),
+                      CheckConstraint('UPDATED_AT IS NOT NULL', name='SSH_CHALLENGE_UPDATED_NN'),
+                      Index('SSH_CHALLENGE_ACCOUNT_EXP_IDX', 'account', 'expired_at'),
+                      {'mysql_engine': 'InnoDB'})
+
+
 class OAuthRequest(BASE, ModelBase):
     """Represents the authentication session parameters of OAuth 2.0 requests"""
     __tablename__ = 'oauth_requests'
