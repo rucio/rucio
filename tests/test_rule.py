@@ -756,6 +756,27 @@ class TestCore:
             set_global_account_limit(rse_expression=f'{rse1}|{rse3}', account=random_account, bytes_=10, session=session)
         pytest.raises(InsufficientAccountLimit, add_rule, dids=[dataset], account=random_account, copies=1, rse_expression=rse1, grouping='ALL', weight=None, lifetime=None, locked=False, subscription_id=None)
 
+    def test_rule_add_fails_account_global_limit_shared_by_rses(self, mock_scope, did_factory, random_account, rse_factory):
+        """ REPLICATION RULE (CORE): Test if a rule fails correctly when its files only exceed a global account limit in total"""
+        rse1, rse1_id = rse_factory.make_mock_rse()
+        rse2, rse2_id = rse_factory.make_mock_rse()
+        files = create_files(3, mock_scope, self.rse1_id, bytes_=100)
+        dataset = did_factory.random_dataset_did()
+        add_did(did_type=DIDType.DATASET, account=random_account, **dataset)
+        attach_dids(dids=files, account=random_account, **dataset)
+        rule = {'dids': [dataset], 'account': random_account, 'copies': 1, 'rse_expression': f'{rse1}|{rse2}', 'grouping': 'NONE',
+                'weight': None, 'lifetime': None, 'locked': False, 'subscription_id': None}
+
+        with db_session(DatabaseOperationType.WRITE) as session:
+            set_local_account_limit(account=random_account, rse_id=rse1_id, bytes_=1000, session=session)
+            set_local_account_limit(account=random_account, rse_id=rse2_id, bytes_=1000, session=session)
+            set_global_account_limit(rse_expression=f'{rse1}|{rse2}', account=random_account, bytes_=299, session=session)
+        pytest.raises(InsufficientAccountLimit, add_rule, **rule)
+
+        with db_session(DatabaseOperationType.WRITE) as session:
+            set_global_account_limit(rse_expression=f'{rse1}|{rse2}', account=random_account, bytes_=300, session=session)
+        assert len(add_rule(**rule)) == 1
+
     def test_rule_add_fails_rse_limit(self, mock_scope, did_factory, jdoe_account):
         """ REPLICATION RULE (CORE): Test if a rule fails correctly when rse limit set"""
 

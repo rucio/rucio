@@ -33,7 +33,7 @@ from rucio.db.sqla.constants import OBSOLETE, DIDType, LockState, ReplicaState, 
 from rucio.db.sqla.session import transactional_session
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Iterable, Sequence
 
     from sqlalchemy.orm import Session
 
@@ -272,16 +272,19 @@ def __apply_rule_to_files_none_grouping(
                 # Nothing to do as the file already has the requested amount of locks
                 continue
             rse_coverage = {str(replica.rse_id): file['bytes'] for replica in replicas[(file['scope'], file['name'])] if replica.state in (ReplicaState.AVAILABLE, ReplicaState.COPYING, ReplicaState.TEMPORARY_UNAVAILABLE)}
+            locked_rse_size = __get_locked_rse_size([file], locks, rule)
             if len(preferred_rse_ids) == 0:
                 rse_tuples = rseselector.select_rse(size=file['bytes'],
                                                     preferred_rse_ids=rse_coverage.keys(),
                                                     blocklist=[str(replica.rse_id) for replica in replicas[(file['scope'], file['name'])] if replica.state == ReplicaState.BEING_DELETED],
-                                                    existing_rse_size=rse_coverage)
+                                                    existing_rse_size=rse_coverage,
+                                                    locked_rse_size=locked_rse_size)
             else:
                 rse_tuples = rseselector.select_rse(size=file['bytes'],
                                                     preferred_rse_ids=preferred_rse_ids,
                                                     blocklist=[str(replica.rse_id) for replica in replicas[(file['scope'], file['name'])] if replica.state == ReplicaState.BEING_DELETED],
-                                                    existing_rse_size=rse_coverage)
+                                                    existing_rse_size=rse_coverage,
+                                                    locked_rse_size=locked_rse_size)
             for rse_tuple in rse_tuples:
                 if len([lock for lock in locks[(file['scope'], file['name'])] if lock.rule_id == rule.id and lock.rse_id == rse_tuple[0]]) == 1:
                     # Due to a bug a lock could have been already submitted for this, in that case, skip it
@@ -383,17 +386,20 @@ def __apply_rule_to_files_all_grouping(
                     else:
                         rse_coverage[replica.rse_id] = file['bytes']
 
+    locked_rse_size = __get_locked_rse_size([file for dataset in datasetfiles for file in dataset['files']], locks, rule)
     if not preferred_rse_ids:
         rse_tuples = rseselector.select_rse(size=bytes_,
                                             preferred_rse_ids=[x[0] for x in sorted(rse_coverage.items(), key=lambda tup: tup[1], reverse=True)],
                                             blocklist=list(blocklist),
                                             prioritize_order_over_weight=True,
-                                            existing_rse_size=rse_coverage)
+                                            existing_rse_size=rse_coverage,
+                                            locked_rse_size=locked_rse_size)
     else:
         rse_tuples = rseselector.select_rse(size=bytes_,
                                             preferred_rse_ids=preferred_rse_ids,
                                             blocklist=list(blocklist),
-                                            existing_rse_size=rse_coverage)
+                                            existing_rse_size=rse_coverage,
+                                            locked_rse_size=locked_rse_size)
     for rse_tuple in rse_tuples:
         for dataset in datasetfiles:
             for file in dataset['files']:
@@ -532,17 +538,20 @@ def __apply_rule_to_files_dataset_grouping(
                     else:
                         rse_coverage[replica.rse_id] = file['bytes']
 
+        locked_rse_size = __get_locked_rse_size(dataset['files'], locks, rule)
         if not preferred_rse_ids:
             rse_tuples = rseselector.select_rse(size=bytes_,
                                                 preferred_rse_ids=[x[0] for x in sorted(rse_coverage.items(), key=lambda tup: tup[1], reverse=True)],
                                                 blocklist=list(blocklist),
                                                 prioritize_order_over_weight=True,
-                                                existing_rse_size=rse_coverage)
+                                                existing_rse_size=rse_coverage,
+                                                locked_rse_size=locked_rse_size)
         else:
             rse_tuples = rseselector.select_rse(size=bytes_,
                                                 preferred_rse_ids=preferred_rse_ids,
                                                 blocklist=list(blocklist),
-                                                existing_rse_size=rse_coverage)
+                                                existing_rse_size=rse_coverage,
+                                                locked_rse_size=locked_rse_size)
         for rse_tuple in rse_tuples:
             for file in dataset['files']:
                 if len([lock for lock in locks[(file['scope'], file['name'])] if lock.rule_id == rule.id]) == rule.copies:
@@ -708,7 +717,8 @@ def __repair_stuck_locks_with_none_grouping(datasetfiles, locks, replicas, sourc
                                                             preferred_rse_ids=rse_coverage.keys(),
                                                             copies=1,
                                                             blocklist=[replica.rse_id for replica in replicas[(file['scope'], file['name'])] if replica.state == ReplicaState.BEING_DELETED] + blocklist_rses + [lock.rse_id],
-                                                            existing_rse_size=rse_coverage)
+                                                            existing_rse_size=rse_coverage,
+                                                            moved_from_rse_id=lock.rse_id)
                         for rse_tuple in rse_tuples:
                             __create_lock_and_replica(file=file,
                                                       dataset=dataset,
@@ -913,6 +923,28 @@ def __repair_stuck_locks_with_dataset_grouping(datasetfiles, locks, replicas, so
                                                                   session=session)
 
     return replicas_to_create, locks_to_create, transfers_to_create, locks_to_delete
+
+
+def __get_locked_rse_size(
+    files: "Iterable[dict[str, Any]]",
+    locks: dict[tuple["InternalScope", str], "Sequence[models.ReplicaLock]"],
+    rule: models.ReplicationRule
+) -> dict[str, int]:
+    """
+    Get the size of the files a rule already has locked at each RSE.
+
+    :param files:  The files to consider.
+    :param locks:  Dict holding all locks.
+    :param rule:   The rule object.
+    :returns:      Dictionary {'rse_id': bytes}
+    """
+
+    locked_rse_size = {}
+    for file in files:
+        for lock in locks[(file['scope'], file['name'])]:
+            if lock.rule_id == rule.id:
+                locked_rse_size[lock.rse_id] = locked_rse_size.get(lock.rse_id, 0) + file['bytes']
+    return locked_rse_size
 
 
 def __is_retry_required(lock, activity):
