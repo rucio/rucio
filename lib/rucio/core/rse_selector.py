@@ -51,6 +51,7 @@ class RSESelector:
         """
         self.account = account
         self.rses = []  # [{'rse_id':, 'weight':, 'staging_area'}]
+        self.global_quota_limit = {}  # {rse_expression: {'resolved_rse_ids':, 'limit':}}
         self.copies = copies
         if weight is not None:
             for rse in rses:
@@ -87,6 +88,7 @@ class RSESelector:
                 rses_with_enough_quota.append(rse)
         else:
             global_quota_limit = get_global_account_limit(account=account, session=session)
+            self.global_quota_limit = global_quota_limit
             all_rse_usages = {usage['rse_id']: usage['bytes'] for usage in get_all_rse_usages_per_account(account=account, session=session)}
             for rse in self.rses:
                 if rse['mock_rse']:
@@ -144,7 +146,9 @@ class RSESelector:
         copies: int = 0,
         blocklist: Optional["Sequence[str]"] = None,
         prioritize_order_over_weight: bool = False,
-        existing_rse_size: Optional[dict[str, int]] = None
+        existing_rse_size: Optional[dict[str, int]] = None,
+        locked_rse_size: Optional[dict[str, int]] = None,
+        moved_from_rse_id: Optional[str] = None
     ) -> list[tuple[str, bool, bool]]:
         """
         Select n RSEs to replicate data to.
@@ -155,6 +159,8 @@ class RSESelector:
         :param blocklist:                    List of blocked rses. (Do not put replicas on these sites)
         :param prioritze_order_over_weight:  Prioritize the order of the preferred_rse_ids list over the picking done by weight.
         :existing_rse_size:                  Dictionary of size of files already present at each rse
+        :param locked_rse_size:              Dictionary of size of files the rule already has locked at each rse. (They do not need global quota again)
+        :param moved_from_rse_id:            RSE an existing lock is moved away from. (Moving it between rses of the same global quota does not need quota)
         :returns:                            List of (RSE_id, staging_area, availability_write) tuples.
         :raises:                             InsufficientAccountLimit, InsufficientTargetRSEs
         """
@@ -182,12 +188,20 @@ class RSESelector:
         if len(rses) < count:
             raise InsufficientAccountLimit('There is insufficient quota on any of the target RSE\'s to fulfill the operation.')
 
+        locked_rse_size = locked_rse_size or {}
+
+        def get_needed_global_quota(rse_expression: str, rse_id: str) -> int:
+            # Only count bytes which are not part of the usage yet
+            if moved_from_rse_id and moved_from_rse_id in self.global_quota_limit[rse_expression]['resolved_rse_ids']:
+                return 0
+            return size - locked_rse_size.get(rse_id, 0)
+
         # Remove rses which do not have enough global quota
         rses_with_enough_quota = []
         for rse in rses:
             enough_global_quota = True
             for rse_expression in rse.get('global_quota_left', []):
-                if rse['global_quota_left'][rse_expression] < size:
+                if rse['global_quota_left'][rse_expression] < get_needed_global_quota(rse_expression, rse['rse_id']):
                     enough_global_quota = False
                     break
             if enough_global_quota:
@@ -199,6 +213,11 @@ class RSESelector:
         for copy in range(count):
             # Remove rses already in the result set
             rses = [rse for rse in rses if rse['rse_id'] not in [item[0] for item in result]]
+            # Remove rses whose global quota was used up by the copies already in the result set
+            rses = [rse for rse in rses if all(quota_left >= get_needed_global_quota(rse_expression, rse['rse_id'])
+                                               for rse_expression, quota_left in rse.get('global_quota_left', {}).items())]
+            if not rses:
+                raise InsufficientAccountLimit('There is insufficient quota on any of the target RSE\'s to fulfill the operation.')
             rses_dict = {}
             for rse in rses:
                 rses_dict[rse['rse_id']] = rse
@@ -211,7 +230,7 @@ class RSESelector:
             else:
                 rse = self.__choose_rse(rses)
             result.append(rse)
-            self.__update_quota(rse, size)
+            self.__update_quota(rse, size, get_needed_global_quota)
         return result
 
     def get_rse_dictionary(self):
@@ -225,19 +244,24 @@ class RSESelector:
             rse_dict[rse['rse_id']] = rse
         return rse_dict
 
-    def __update_quota(self, rse, size):
+    def __update_quota(self, rse, size, get_needed_global_quota):
         """
         Update the internal quota value.
 
         :param rse:      RSE tuple to update.
         :param size:     Size to subtract.
+        :param get_needed_global_quota:  Function to get the size to subtract from a global quota.
         """
 
         for element in self.rses:
             if element['rse_id'] == rse[0]:
                 element['quota_left'] -= size
                 for rse_expression in element.get('global_quota_left', []):
-                    element['global_quota_left'][rse_expression] -= size
+                    # The global quota is shared by all the rses of the expression
+                    needed_global_quota = get_needed_global_quota(rse_expression, rse[0])
+                    for other_element in self.rses:
+                        if rse_expression in other_element.get('global_quota_left', []):
+                            other_element['global_quota_left'][rse_expression] -= needed_global_quota
                 return
 
     def __choose_rse(self, rses):

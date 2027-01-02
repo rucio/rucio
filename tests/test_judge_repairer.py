@@ -17,18 +17,19 @@ from hashlib import sha256
 
 import pytest
 from dogpile.cache import make_region
-from sqlalchemy import and_, select
+from sqlalchemy import and_, delete, select
 
 from rucio.common.config import config_get, config_get_bool
 from rucio.common.types import InternalAccount, InternalScope
 from rucio.core import rse_expression_parser
-from rucio.core.account_limit import set_local_account_limit
+from rucio.core.account_counter import update_account_counter
+from rucio.core.account_limit import set_global_account_limit, set_local_account_limit
 from rucio.core.did import add_did, attach_dids
 from rucio.core.lock import failed_transfer, get_replica_locks, successful_transfer
 from rucio.core.replica import get_replica
 from rucio.core.request import cancel_request_did
 from rucio.core.rse import add_rse, add_rse_attribute, del_rse_attribute, update_rse
-from rucio.core.rule import add_rule, get_rule
+from rucio.core.rule import add_rule, get_rule, repair_rule
 from rucio.core.transfer import cancel_transfers
 from rucio.daemons.judge.evaluator import re_evaluator
 from rucio.daemons.judge.repairer import rule_repairer
@@ -308,6 +309,81 @@ class TestJudgeRepairer:
         rule_repairer(once=True)
         assert (RuleState.REPLICATING == get_rule(rule_id)['state'])
         assert (get_replica_locks(scope=files[3]['scope'], name=files[3]['name'])[0].rse_id != old_rse_id)
+
+    def test_to_repair_a_rule_with_none_grouping_within_a_global_account_limit(self, random_account, rse_factory):
+        """ JUDGE REPAIRER: Test that moving locks between RSEs of the same global account limit does not use up the limit"""
+
+        rule_repairer(once=True)  # Clean out the repairer
+        scope = InternalScope('mock', **self.vo)
+        rses = [rse_factory.make_mock_rse() for _ in range(2)]
+        rse_expression = '|'.join(rse for rse, _ in rses)
+        files = create_files(3, scope, self.rse4_id, bytes_=100)
+        dataset = did_name_generator('dataset')
+        add_did(scope, dataset, DIDType.DATASET, random_account)
+        attach_dids(scope, dataset, files, random_account)
+        with db_session(DatabaseOperationType.WRITE) as session:
+            for _, rse_id in rses:
+                set_local_account_limit(random_account, rse_id, -1, session=session)
+            # The rule uses 300 bytes, this leaves space for one more file
+            set_global_account_limit(random_account, rse_expression, 400, session=session)
+
+        rule_id = add_rule(dids=[{'scope': scope, 'name': dataset}], account=random_account, copies=1, rse_expression=rse_expression, grouping='NONE', weight=None, lifetime=None, locked=False, subscription_id=None)[0]
+        with db_session(DatabaseOperationType.WRITE) as session:
+            for _, rse_id in rses:
+                update_account_counter(account=random_account, rse_id=rse_id, session=session)
+
+        old_rse_ids = {file['name']: get_replica_locks(scope=scope, name=file['name'])[0].rse_id for file in files}
+        for name, rse_id in old_rse_ids.items():
+            failed_transfer(scope=scope, name=name, rse_id=rse_id)
+        assert (RuleState.STUCK == get_rule(rule_id)['state'])
+
+        rule_repairer(once=True)
+
+        assert (RuleState.REPLICATING == get_rule(rule_id)['state'])
+        for name, rse_id in old_rse_ids.items():
+            assert (get_replica_locks(scope=scope, name=name)[0].rse_id != rse_id)
+
+    @pytest.mark.parametrize('grouping', ['NONE', 'DATASET', 'ALL'])
+    def test_to_repair_a_rule_with_a_missing_copy_within_a_global_account_limit(self, grouping, random_account, rse_factory):
+        """ JUDGE REPAIRER: Test that recreating one missing lock only needs global account limit for this lock"""
+
+        scope = InternalScope('mock', **self.vo)
+        rses = [rse_factory.make_mock_rse() for _ in range(2)]
+        rse_expression = '|'.join(rse for rse, _ in rses)
+        files = create_files(3, scope, self.rse4_id, bytes_=100)
+        dataset = did_name_generator('dataset')
+        add_did(scope, dataset, DIDType.DATASET, random_account)
+        attach_dids(scope, dataset, files, random_account)
+        with db_session(DatabaseOperationType.WRITE) as session:
+            for _, rse_id in rses:
+                set_local_account_limit(random_account, rse_id, -1, session=session)
+            set_global_account_limit(random_account, rse_expression, 1000, session=session)
+
+        rule_id = add_rule(dids=[{'scope': scope, 'name': dataset}], account=random_account, copies=2, rse_expression=rse_expression, grouping=grouping, weight=None, lifetime=None, locked=False, subscription_id=None)[0]
+        # The locks of another rule at the same RSE do not count for this rule
+        add_rule(dids=[{'scope': scope, 'name': dataset}], account=random_account, copies=1, rse_expression=rses[0][0], grouping=grouping, weight=None, lifetime=None, locked=False, subscription_id=None)
+        with db_session(DatabaseOperationType.WRITE) as session:
+            for _, rse_id in rses:
+                update_account_counter(account=random_account, rse_id=rse_id, session=session)
+            stmt = delete(
+                models.ReplicaLock
+            ).where(
+                and_(models.ReplicaLock.rule_id == rule_id,
+                     models.ReplicaLock.name == files[1]['name'],
+                     models.ReplicaLock.rse_id == rses[0][1])
+            )
+            session.execute(stmt)
+            # The rules use 900 bytes, one more lock does not fit
+            set_global_account_limit(random_account, rse_expression, 999, session=session)
+        repair_rule(rule_id)
+        assert (RuleState.STUCK == get_rule(rule_id)['state'])
+
+        with db_session(DatabaseOperationType.WRITE) as session:
+            set_global_account_limit(random_account, rse_expression, 1000, session=session)
+        repair_rule(rule_id)
+        assert (RuleState.REPLICATING == get_rule(rule_id)['state'])
+        for file in files:
+            assert ({lock.rse_id for lock in get_replica_locks(scope=scope, name=file['name']) if lock.rule_id == rule_id} == {rse_id for _, rse_id in rses})
 
     def test_to_repair_a_rule_with_only_1_rse_whose_site_is_blocklisted(self):
         """ JUDGE REPAIRER: Test to repair a rule with only 1 rse whose site is blocklisted"""

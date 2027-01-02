@@ -164,3 +164,70 @@ class TestRSESelectorDynamic:
         rse_selector.select_rse(10, [rse2_id], copies=1)
         rses = rse_selector.select_rse(5, [], copies=2)
         assert len(rses) == 2
+
+    def test_4(self, random_account, test_rses):
+        # a global quota shared by both RSEs is used up by the first selection -> error
+        rse1_name, rse1_id, rse1, rse2_name, rse2_id, rse2 = test_rses
+        with db_session(DatabaseOperationType.WRITE) as session:
+            set_global_account_limit(account=random_account, rse_expression=f'{rse1_name}|{rse2_name}', bytes_=15, session=session)
+            set_local_account_limit(account=random_account, rse_id=rse1_id, bytes_=100, session=session)
+            set_local_account_limit(account=random_account, rse_id=rse2_id, bytes_=100, session=session)
+        rse_selector = RSESelector(random_account, [rse1, rse2], None, 1)
+        rse_selector.select_rse(10, [rse1_id])
+        with pytest.raises(InsufficientAccountLimit):
+            rse_selector.select_rse(6, [rse2_id])
+        # exactly the remaining global quota still fits
+        assert rse_selector.select_rse(5, [rse2_id])[0][0] == rse2_id
+
+    def test_5(self, random_account, test_rses):
+        # a global quota shared by both RSEs has to hold all copies of one selection
+        rse1_name, rse1_id, rse1, rse2_name, rse2_id, rse2 = test_rses
+        with db_session(DatabaseOperationType.WRITE) as session:
+            set_global_account_limit(account=random_account, rse_expression=f'{rse1_name}|{rse2_name}', bytes_=20, session=session)
+            set_local_account_limit(account=random_account, rse_id=rse1_id, bytes_=100, session=session)
+            set_local_account_limit(account=random_account, rse_id=rse2_id, bytes_=100, session=session)
+        with pytest.raises(InsufficientAccountLimit):
+            RSESelector(random_account, [rse1, rse2], None, 2).select_rse(11, [])
+        assert len(RSESelector(random_account, [rse1, rse2], None, 2).select_rse(10, [])) == 2
+
+    def test_6(self, random_account, test_rses, rse_factory):
+        # the shared global quota only holds one copy -> the second copy goes to the RSE outside of it
+        rse1_name, rse1_id, rse1, rse2_name, rse2_id, rse2 = test_rses
+        _, rse3_id = rse_factory.make_mock_rse()
+        rse3 = {'id': rse3_id, 'staging_area': False}
+        with db_session(DatabaseOperationType.WRITE) as session:
+            set_global_account_limit(account=random_account, rse_expression=f'{rse1_name}|{rse2_name}', bytes_=10, session=session)
+            for rse_id in (rse1_id, rse2_id, rse3_id):
+                set_local_account_limit(account=random_account, rse_id=rse_id, bytes_=100, session=session)
+        rse_selector = RSESelector(random_account, [rse1, rse2, rse3], None, 2)
+        rses = rse_selector.select_rse(10, [rse1_id, rse2_id], prioritize_order_over_weight=True)
+        assert [rse[0] for rse in rses] == [rse1_id, rse3_id]
+
+    def test_7(self, random_account, test_rses, rse_factory):
+        # moving a lock only needs global quota if it comes from an RSE outside of it, even if this RSE can not be selected
+        rse1_name, rse1_id, rse1, rse2_name, rse2_id, rse2 = test_rses
+        _, rse3_id = rse_factory.make_mock_rse()
+        with db_session(DatabaseOperationType.WRITE) as session:
+            set_global_account_limit(account=random_account, rse_expression=f'{rse1_name}|{rse2_name}', bytes_=10, session=session)
+            set_local_account_limit(account=random_account, rse_id=rse2_id, bytes_=100, session=session)
+        rse_selector = RSESelector(random_account, [rse2], None, 1)
+        with pytest.raises(InsufficientAccountLimit):
+            rse_selector.select_rse(11, [], moved_from_rse_id=rse3_id)
+        for _ in range(2):
+            assert rse_selector.select_rse(11, [], moved_from_rse_id=rse1_id)[0][0] == rse2_id
+        # the moves did not use up the global quota
+        assert rse_selector.select_rse(10, [])[0][0] == rse2_id
+
+    def test_8(self, random_account, test_rses):
+        # files which the rule already has locked at an RSE do not need global quota again
+        rse1_name, rse1_id, rse1, rse2_name, rse2_id, rse2 = test_rses
+        with db_session(DatabaseOperationType.WRITE) as session:
+            set_global_account_limit(account=random_account, rse_expression=f'{rse1_name}|{rse2_name}', bytes_=15, session=session)
+            set_local_account_limit(account=random_account, rse_id=rse1_id, bytes_=100, session=session)
+            set_local_account_limit(account=random_account, rse_id=rse2_id, bytes_=100, session=session)
+        rse_selector = RSESelector(random_account, [rse1, rse2], None, 2)
+        # 4 more bytes on the first RSE and 10 bytes on the second RSE
+        assert len(rse_selector.select_rse(10, [], locked_rse_size={rse1_id: 6})) == 2
+        with pytest.raises(InsufficientAccountLimit):
+            rse_selector.select_rse(2, [], copies=1)
+        assert len(rse_selector.select_rse(1, [], copies=1)) == 1
